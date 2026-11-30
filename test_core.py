@@ -1,5 +1,6 @@
 """Run with:  python -m unittest test_core.py"""
 import datetime as dt
+import json
 import os
 import unittest
 
@@ -17,12 +18,25 @@ def new_store():
     if not url:
         return Store(":memory:")
     s = Store(url)
-    for t in ("tasks", "shown", "chats"):
+    for t in ("tasks", "shown", "chats", "task_events"):
         s._x(f"DROP TABLE IF EXISTS {t}")
     return Store(url)
 
 
-class DateTests(unittest.TestCase):
+
+class CaseInsensitive:
+    """Titles are capitalized by the bot, so compare reply text without caring about case."""
+    def assertIn(self, member, container, msg=None):
+        if isinstance(member, str) and isinstance(container, str):
+            member, container = member.lower(), container.lower()
+        super().assertIn(member, container, msg)
+
+    def assertNotIn(self, member, container, msg=None):
+        if isinstance(member, str) and isinstance(container, str):
+            member, container = member.lower(), container.lower()
+        super().assertNotIn(member, container, msg)
+
+class DateTests(CaseInsensitive, unittest.TestCase):
     def test_dates(self):
         self.assertEqual(parse_date("tomorrow", MON), dt.date(2026, 12, 1))
         self.assertEqual(parse_date("fri", MON), dt.date(2026, 12, 4))
@@ -43,7 +57,7 @@ class DateTests(unittest.TestCase):
         self.assertEqual(extract_meta("today", MON), ("today", None, None))
 
 
-class FlowTests(unittest.TestCase):
+class FlowTests(CaseInsensitive, unittest.TestCase):
     def setUp(self):
         self.s = new_store()
         self.addCleanup(getattr(self.s.db, "close", lambda: None))
@@ -52,14 +66,14 @@ class FlowTests(unittest.TestCase):
         return handle_message(self.s, CHAT, text, day)
 
     def titles(self):
-        return {t["title"]: t for t in self.s.open_tasks(CHAT)}
+        return {t["title"].lower(): t for t in self.s.open_tasks(CHAT)}
 
     def test_full_flow(self):
         r = self.say("add finish Q4 report today !, add call dentist today, add groceries")
         self.assertIn("➕ finish Q4 report", r)
         self.assertIn("1. 🔴 finish Q4 report", r)
         t = self.titles()
-        self.assertEqual(t["finish Q4 report"]["priority"], 2)
+        self.assertEqual(t["finish q4 report"]["priority"], 2)
         self.assertIsNone(t["groceries"]["due"])
 
         r = self.say("done 2, report is in progress, add pick up dry cleaning tomorrow")
@@ -67,7 +81,7 @@ class FlowTests(unittest.TestCase):
         self.assertIn("🔄 finish Q4 report: in progress", r)
         t = self.titles()
         self.assertNotIn("call dentist", t)
-        self.assertEqual(t["finish Q4 report"]["status"], "doing")
+        self.assertEqual(t["finish q4 report"]["status"], "doing")
         self.assertEqual(t["pick up dry cleaning"]["due"], "2026-12-01")
 
     def test_multi_and_inherit(self):
@@ -124,7 +138,7 @@ class FlowTests(unittest.TestCase):
         self.say("add pay rent today")
         r = self.say("list", day=MON + dt.timedelta(days=2))
         self.assertIn("pay rent  ⚠️ was due Mon", r)
-        self.assertLess(r.index("Today"), r.index("pay rent"))          # overdue sits at the top of Today
+        self.assertLess(r.index("Today"), r.index("Pay rent"))          # overdue sits at the top of Today
 
     def test_slash_and_noop(self):
         self.assertIn("Here's what I understand", self.say("/help@MyPlannerBot"))
@@ -138,7 +152,50 @@ class FlowTests(unittest.TestCase):
         self.assertIn("➕ buy milk", r)
 
 
-class LayoutTests(unittest.TestCase):
+class HistoryTests(CaseInsensitive, unittest.TestCase):
+    def setUp(self):
+        self.s = new_store()
+        self.addCleanup(getattr(self.s.db, "close", lambda: None))
+
+    def say(self, text):
+        return handle_message(self.s, CHAT, text, MON)
+
+    def test_delete_keeps_the_task_and_undo_brings_it_back(self):
+        self.say("add call the bank")
+        tid = self.s.open_tasks(CHAT)[0]["id"]
+        self.say("delete 1")
+        self.assertEqual(self.s.open_tasks(CHAT), [])
+        row = self.s.get(CHAT, tid)
+        self.assertEqual(row["status"], "deleted")            # still in the database
+        self.assertTrue(row["deleted_at"])
+        self.assertNotIn("Call the bank", plain(self.say("list")))
+        self.say("undo call the bank")
+        self.assertEqual(self.s.get(CHAT, tid)["status"], "todo")
+
+    def test_every_change_is_logged(self):
+        self.say("add call the bank")
+        tid = self.s.open_tasks(CHAT)[0]["id"]
+        for m in ("move 1 to friday", "rename 1 to call the credit union", "prioritize 1",
+                  "start 1", "done 1", "undo call the credit union", "delete 1"):
+            self.say(m if not m.startswith("undo") else m)
+            self.say("list")
+        events = self.s.history(CHAT, tid)
+        self.assertEqual([e["action"] for e in events],
+                         ["added", "moved", "renamed", "priority", "started", "done", "reopened", "deleted"])
+        renamed = json.loads(events[2]["detail"])
+        self.assertEqual(renamed["title"], {"from": "Call the bank", "to": "Call the credit union"})
+
+    def test_titles_are_tidied(self):
+        r = self.say("add   pick up   dry cleaning.  ")
+        self.assertIn("➕ Pick up dry cleaning", r)
+        self.assertEqual(self.s.open_tasks(CHAT)[0]["title"], "Pick up dry cleaning")
+        self.say("rename 1 to get the suit too")
+        self.assertEqual(self.s.open_tasks(CHAT)[0]["title"], "Get the suit too")
+        self.say("add iPhone repair")
+        self.assertIn("iPhone repair", [t["title"] for t in self.s.open_tasks(CHAT)])
+
+
+class LayoutTests(CaseInsensitive, unittest.TestCase):
     def setUp(self):
         self.s = new_store()
         self.addCleanup(getattr(self.s.db, "close", lambda: None))
@@ -146,8 +203,8 @@ class LayoutTests(unittest.TestCase):
     def test_order_today_upcoming_anytime(self):
         handle_message(self.s, CHAT, "add fix window, add verse tomorrow, add report today, "
                                      "add donations fri, add trip 12/20", MON)
-        r = plain(handle_message(self.s, CHAT, "list", MON))
-        order = [r.index(x) for x in ("📅 Today · Mon, Nov 30", "1. report", "🔜 Upcoming",
+        r = plain(handle_message(self.s, CHAT, "list", MON)).lower()
+        order = [r.index(x.lower()) for x in ("📅 Today · Mon, Nov 30", "1. report", "🔜 Upcoming",
                                       "Tomorrow · Tue, Dec 1", "2. verse", "Fri, Dec 4", "3. donations",
                                       "🗂 Anytime", "4. fix window", "+1 later")]
         self.assertEqual(order, sorted(order))
@@ -164,7 +221,7 @@ class LayoutTests(unittest.TestCase):
         self.assertIn("buy &lt;milk&gt; &amp; eggs", h)
 
 
-class SettingsAndScheduleTests(unittest.TestCase):
+class SettingsAndScheduleTests(CaseInsensitive, unittest.TestCase):
     def setUp(self):
         self.s = new_store()
         self.addCleanup(getattr(self.s.db, "close", lambda: None))

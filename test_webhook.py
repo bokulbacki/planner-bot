@@ -19,7 +19,20 @@ def upd(text, chat=42, uid=42):
                                          "from": {"id": uid}, "text": text}}
 
 
-class WebhookLogicTests(unittest.TestCase):
+
+class CaseInsensitive:
+    """Titles are capitalized by the bot, so compare reply text without caring about case."""
+    def assertIn(self, member, container, msg=None):
+        if isinstance(member, str) and isinstance(container, str):
+            member, container = member.lower(), container.lower()
+        super().assertIn(member, container, msg)
+
+    def assertNotIn(self, member, container, msg=None):
+        if isinstance(member, str) and isinstance(container, str):
+            member, container = member.lower(), container.lower()
+        super().assertNotIn(member, container, msg)
+
+class WebhookLogicTests(CaseInsensitive, unittest.TestCase):
     def setUp(self):
         self.s = Store(":memory:")
         self.addCleanup(self.s.db.close)
@@ -103,7 +116,7 @@ class FakeResponse:
     def __exit__(self, *a): return False
 
 
-class ClaudeInterpreterTests(unittest.TestCase):
+class ClaudeInterpreterTests(CaseInsensitive, unittest.TestCase):
     def setUp(self):
         self.s = Store(":memory:")
         self.addCleanup(self.s.db.close)
@@ -245,7 +258,7 @@ def tap(data, chat=42, uid=42, message_id=7):
                                                 "message": {"message_id": message_id, "chat": {"id": chat}}}}
 
 
-class ButtonTests(unittest.TestCase):
+class ButtonTests(CaseInsensitive, unittest.TestCase):
     def setUp(self):
         self.s = Store(":memory:")
         self.addCleanup(self.s.db.close)
@@ -258,19 +271,19 @@ class ButtonTests(unittest.TestCase):
     def test_list_replies_carry_buttons(self):
         r = webhook.handle_update(self.s, upd("add report today, add verse tomorrow"))
         labels = [b["text"] for b in self.buttons(r)]
-        self.assertEqual(labels, ["✅ 1. report", "✅ 2. verse", "📋 Show all", "⚙️ Settings"])
+        self.assertEqual(labels, ["✅ 1. Report", "✅ 2. Verse", "📋 Show all", "⚙️ Settings"])
         self.assertNotIn("reply_markup", webhook.handle_update(self.s, upd("help")))
 
     def test_tap_done_updates_message_in_place(self):
         r = webhook.handle_update(self.s, upd("add report today, add verse tomorrow"))
         done_data = self.buttons(r)[0]["callback_data"]
         ans = webhook.handle_update(self.s, tap(done_data), token="T", send=self.send)
-        self.assertEqual(ans, {"method": "answerCallbackQuery", "callback_query_id": "cb1", "text": "✅ report"})
+        self.assertEqual(ans, {"method": "answerCallbackQuery", "callback_query_id": "cb1", "text": "✅ Report"})
         method, payload = self.sent[-1]
         self.assertEqual(method, "editMessageText")
         self.assertEqual(payload["message_id"], 7)
         self.assertNotIn("report", payload["text"].split("Upcoming")[0].split("\n", 1)[1])
-        self.assertEqual([b["text"] for b in payload["reply_markup"]["inline_keyboard"][0]], ["✅ 1. verse"])
+        self.assertEqual([b["text"] for b in payload["reply_markup"]["inline_keyboard"][0]], ["✅ 1. Verse"])
         ans = webhook.handle_update(self.s, tap(done_data), token="T", send=self.send)
         self.assertEqual(ans["text"], "Already done.")
 
@@ -296,7 +309,7 @@ class ButtonTests(unittest.TestCase):
         webhook.handle_update(self.s, upd("add secret plan today", chat=1, uid=1))
         tid = self.s.open_tasks(1)[0]["id"]
         ans = webhook.handle_update(self.s, tap(f"done:{tid}:list", chat=2, uid=2), token="T", send=self.send)
-        self.assertEqual(ans["text"], "That task is gone.")
+        self.assertEqual(ans["text"], "That task was removed.")
         self.assertEqual(len(self.s.open_tasks(1)), 1)
 
     def test_disallowed_user_tap_is_ignored(self):
@@ -326,7 +339,7 @@ except ImportError:
 
 
 @unittest.skipUnless(HAVE_FLASK, "Flask not installed")
-class EndpointTests(unittest.TestCase):
+class EndpointTests(CaseInsensitive, unittest.TestCase):
     def setUp(self):
         env = {"APP_SECRET": SECRET, "TELEGRAM_BOT_TOKEN": "T", "DATABASE_URL": "postgresql://unused"}
         p = mock.patch.dict(os.environ, env)

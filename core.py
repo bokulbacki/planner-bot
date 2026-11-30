@@ -37,7 +37,7 @@ def _schema(pg: bool) -> list[str]:
             chat_id {big} NOT NULL,
             title TEXT NOT NULL,
             due TEXT,                              -- ISO date, NULL = anytime
-            status TEXT NOT NULL DEFAULT 'todo',   -- todo | doing | done
+            status TEXT NOT NULL DEFAULT 'todo',   -- todo | doing | done | deleted
             priority INTEGER NOT NULL DEFAULT 1,   -- 0 low, 1 normal, 2 high
             created_at TEXT NOT NULL,
             done_at TEXT)""",
@@ -47,10 +47,21 @@ def _schema(pg: bool) -> list[str]:
         f"""CREATE TABLE IF NOT EXISTS chats(
             chat_id {big} PRIMARY KEY, subscribed INTEGER NOT NULL DEFAULT 1)""",
         "CREATE INDEX IF NOT EXISTS tasks_chat ON tasks(chat_id, status)",
+        # Every change to a task, kept forever: what happened, what changed, and when.
+        f"""CREATE TABLE IF NOT EXISTS task_events(
+            id {pk},
+            task_id {big} NOT NULL,
+            chat_id {big} NOT NULL,
+            action TEXT NOT NULL,                  -- added | done | started | reopened | deleted
+                                                   -- | moved | renamed | priority | updated
+            detail TEXT,                           -- JSON: what changed (from -> to)
+            at TEXT NOT NULL)""",
+        "CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task_id)",
     ]
 
 
 # Per-user settings, added to the chats table (also upgrades older databases).
+TASK_COLUMNS = {"deleted_at": "TEXT"}
 CHAT_COLUMNS = {"pending_message": "TEXT", "pending_question": "TEXT", "pending_at": "TEXT",
                 "tz": "TEXT", "morning": "TEXT", "evening": "TEXT",
                 "last_morning": "TEXT", "last_evening": "TEXT"}
@@ -77,16 +88,19 @@ class Store:
         if self.pg:
             for col, typ in CHAT_COLUMNS.items():
                 self._x(f"ALTER TABLE chats ADD COLUMN IF NOT EXISTS {col} {typ}")
+            for col, typ in TASK_COLUMNS.items():
+                self._x(f"ALTER TABLE tasks ADD COLUMN IF NOT EXISTS {col} {typ}")
             # Supabase exposes tables through its public REST API. Row-level security with no
             # policies blocks that API completely; the bot connects as the table owner, so it
             # still has full access.
-            for t in ("tasks", "shown", "chats"):
+            for t in ("tasks", "shown", "chats", "task_events"):
                 self._x(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")
         else:
-            have = {r[1] for r in self.db.execute("PRAGMA table_info(chats)")}
-            for col, typ in CHAT_COLUMNS.items():
-                if col not in have:
-                    self._x(f"ALTER TABLE chats ADD COLUMN {col} {typ}")
+            for table, cols in (("chats", CHAT_COLUMNS), ("tasks", TASK_COLUMNS)):
+                have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+                for col, typ in cols.items():
+                    if col not in have:
+                        self._x(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
         self.defaults = {"tz": default_tz, "morning": default_morning, "evening": default_evening}
 
     # ---- low-level helpers: same SQL for both databases ("?" placeholders)
@@ -108,12 +122,20 @@ class Store:
     def _one(self, sql, params=()):
         return self._run(sql, params, "one")
 
-    # ---- tasks
+    # ---- tasks (nothing is ever erased: deleting hides a task, and every change is logged)
+    def log_event(self, chat, tid, action, detail=None):
+        self._x("INSERT INTO task_events(task_id,chat_id,action,detail,at) VALUES(?,?,?,?,?)",
+                (tid, chat, action, json.dumps(detail, default=str) if detail else None,
+                 dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")))
+
     def add(self, chat, title, due=None, priority=1) -> int:
+        title = tidy_title(title)
         row = self._one(
             "INSERT INTO tasks(chat_id,title,due,priority,created_at) VALUES(?,?,?,?,?) RETURNING id",
             (chat, title, due.isoformat() if due else None, priority,
              dt.datetime.now().isoformat(timespec="seconds")))
+        self.log_event(chat, row["id"], "added",
+                       {"title": title, "due": due.isoformat() if due else None, "priority": priority})
         return row["id"]
 
     def get(self, chat, tid):
@@ -123,21 +145,43 @@ class Store:
         for k, v in fields.items():
             if isinstance(v, dt.date):
                 fields[k] = v.isoformat()
+        if "title" in fields:
+            fields["title"] = tidy_title(fields["title"])
+        before = self.get(chat, tid)
         cols = ", ".join(f"{k}=?" for k in fields)
         self._x(f"UPDATE tasks SET {cols} WHERE chat_id=? AND id=?", (*fields.values(), chat, tid))
+        if before is None:
+            return
+        changes = {k: {"from": before[k], "to": v} for k, v in fields.items() if before[k] != v}
+        if not changes:
+            return
+        status = changes.get("status", {}).get("to")
+        action = ({"done": "done", "doing": "started", "deleted": "deleted"}.get(status)
+                  or ("reopened" if status == "todo" else None)
+                  or ("moved" if set(changes) == {"due"} else None)
+                  or ("renamed" if set(changes) == {"title"} else None)
+                  or ("priority" if set(changes) == {"priority"} else None)
+                  or "updated")
+        self.log_event(chat, tid, action, changes)
 
     def delete(self, chat, tid):
-        self._x("DELETE FROM tasks WHERE chat_id=? AND id=?", (chat, tid))
+        """Hide the task from lists. It stays in the database, with its history."""
+        self.update(chat, tid, status="deleted",
+                    deleted_at=dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"))
 
     def open_tasks(self, chat):
         return self._all(
-            "SELECT * FROM tasks WHERE chat_id=? AND status<>'done' "
+            "SELECT * FROM tasks WHERE chat_id=? AND status NOT IN ('done','deleted') "
             "ORDER BY due IS NULL, due, priority DESC, id", (chat,))
 
     def recent_done(self, chat, limit=30):
+        """Finished and deleted tasks, newest first, so 'undo' can bring either back."""
         return self._all(
-            "SELECT * FROM tasks WHERE chat_id=? AND status='done' "
-            "ORDER BY done_at DESC, id DESC LIMIT ?", (chat, limit))
+            "SELECT * FROM tasks WHERE chat_id=? AND status IN ('done','deleted') "
+            "ORDER BY COALESCE(deleted_at, done_at) DESC, id DESC LIMIT ?", (chat, limit))
+
+    def history(self, chat, tid):
+        return self._all("SELECT * FROM task_events WHERE chat_id=? AND task_id=? ORDER BY id", (chat, tid))
 
     def done_on(self, chat, day: dt.date):
         return self._all(
@@ -273,6 +317,15 @@ def parse_date(s: str, today: dt.date) -> dt.date | None:
     except ValueError:
         return None
     return None
+
+
+def tidy_title(title: str) -> str:
+    """Basic clean-up for every title: single spaces, no trailing period, capital first letter.
+    (Claude also fixes spelling and grammar when it reads the message.)"""
+    t = re.sub(r"\s+", " ", (title or "").strip()).rstrip(".")
+    if t[:1].islower() and not t[1:2].isupper():          # leave "iPhone", "eBay" alone
+        t = t[0].upper() + t[1:]
+    return t
 
 
 def extract_meta(text: str, today: dt.date):
@@ -655,8 +708,8 @@ def handle_button(store: Store, chat: int, data: str, today: dt.date | None = No
         tid, _, view = rest.partition(":")
         view = view if view in ("list", "all") else "list"
         t = store.get(chat, int(tid)) if tid.isdigit() else None
-        if not t:
-            note = "That task is gone."
+        if not t or t["status"] == "deleted":
+            note = "That task was removed."
         elif t["status"] == "done":
             note = "Already done."
         else:
@@ -961,6 +1014,7 @@ def handle_message(store: Store, chat: int, text: str, today: dt.date | None = N
             if not a.title:
                 out.append("❓ Add what?")
                 continue
+            a.title = tidy_title(a.title)
             store.add(chat, a.title, a.due, 1 if a.priority is None else a.priority)
             when = f" · {fmt_due(a.due, today)}" if a.due else ""
             flag = " 🔴" if a.priority == 2 else ""
@@ -978,7 +1032,7 @@ def handle_message(store: Store, chat: int, text: str, today: dt.date | None = N
                     store.update(chat, tid, status="doing")
                     out.append(f"🔄 {t['title']}: in progress")
                 elif k == "reopen":
-                    store.update(chat, tid, status="todo", done_at=None)
+                    store.update(chat, tid, status="todo", done_at=None, deleted_at=None)
                     out.append(f"↩️ Reopened: {t['title']}")
                 elif k == "delete":
                     store.delete(chat, tid)
@@ -996,6 +1050,7 @@ def handle_message(store: Store, chat: int, text: str, today: dt.date | None = N
                 out.append("❓ Rename one task at a time.")
                 continue
             t = store.get(chat, a.ids[0])
+            a.title = tidy_title(a.title)
             store.update(chat, a.ids[0], title=a.title)
             out.append(f"✏️ {t['title']} → {a.title}")
             changed = True
@@ -1062,6 +1117,8 @@ Rules for commands:
   "this morning" and "later" mean today; "tomorrow morning" means tomorrow; a weekday means
   its next occurrence.
 - Titles: short, clear, in the person's own words, starting with a verb where natural.
+  Fix spelling, grammar and capitalization (capital first letter, proper nouns capitalized,
+  no trailing period), e.g. "call mom abt dentist appt" -> "Call Mom about the dentist appointment".
   Drop filler such as "I need to", "remind me to", "don't forget to".
   Keep times of day in the title, e.g. "6:30am workout before group".
 - One add per task when a message mentions several.

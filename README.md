@@ -159,6 +159,12 @@ With a Claude key set, Claude reads every message except exact commands on list 
 
 The health page (`/`) shows `"ai_interpreter": "claude"` once it's on. It uses Claude Haiku 5.5 by default (set `CLAUDE_MODEL` to change it). Each message Claude reads is sent together with your current list; a typical month costs a few cents. Logs record only whether Claude was used, succeeded or failed, never message text.
 
+## Your data and its history
+
+Nothing is ever erased. Deleting a task hides it from your lists but keeps it in the database (`status = 'deleted'`, with `deleted_at`), and `undo` brings it back. Every change to every task (added, finished, started, reopened, moved, renamed, priority, deleted) is recorded in the `task_events` table, with what changed from and to, and when.
+
+Task titles are tidied as they're saved: Claude fixes spelling, grammar and capitalization, and even without Claude the bot trims spacing, drops a trailing period and capitalizes the first letter (leaving words like "iPhone" alone).
+
 ## Development
 
 - `core.py`: storage (SQLite file or Postgres URL), plain-English parser, per-user settings and scheduling
