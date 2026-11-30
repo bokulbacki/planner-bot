@@ -126,6 +126,7 @@ class ClaudeInterpreterTests(unittest.TestCase):
         self.assertEqual(url, "https://api.anthropic.com/v1/messages")
         self.assertEqual(headers.get("X-api-key"), "sk-test")
         self.assertEqual(body["model"], "claude-haiku-5-5")
+        self.assertNotIn("temperature", body)               # Haiku 5.5 rejects it with HTTP 400
         self.assertIn("1. fix passenger left window", body["messages"][0]["content"])
 
     def test_clear_messages_never_call_claude(self):

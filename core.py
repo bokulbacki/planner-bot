@@ -911,8 +911,7 @@ def claude_rewriter(api_key: str, model: str = CLAUDE_MODEL, timeout: float = 12
     def rewrite(text: str, listing: str, today: dt.date) -> str | None:
         body = json.dumps({
             "model": model,
-            "max_tokens": 300,
-            "temperature": 0,
+            "max_tokens": 1024,    # newer Claude models reject custom temperature settings
             "system": LLM_SYSTEM,
             "messages": [{"role": "user", "content": LLM_USER.format(
                 today=today.strftime("%A %Y-%m-%d"), listing=listing, text=text[:2000])}],
