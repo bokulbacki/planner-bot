@@ -15,7 +15,7 @@ from pathlib import Path
 from telegram import BotCommand, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from core import HELP, Store, handle_message, ollama_rewriter, scheduled_messages, welcome
+from core import HELP, Store, claude_rewriter, handle_message, ollama_rewriter, scheduled_messages, welcome
 
 
 def load_env(path=".env"):
@@ -48,8 +48,12 @@ store = Store(os.getenv("DATABASE_URL") or db_path(),
               default_tz=os.getenv("TIMEZONE", "America/Chicago"),
               default_morning=os.getenv("MORNING_TIME", "07:00"),
               default_evening=os.getenv("EVENING_TIME", "20:00"))
-llm = (ollama_rewriter(os.getenv("OLLAMA_URL", "http://localhost:11434"), os.environ["OLLAMA_MODEL"])
-       if os.getenv("OLLAMA_MODEL") else None)
+if os.getenv("ANTHROPIC_API_KEY"):
+    llm = claude_rewriter(os.environ["ANTHROPIC_API_KEY"], os.getenv("CLAUDE_MODEL") or "claude-haiku-5-5")
+elif os.getenv("OLLAMA_MODEL"):
+    llm = ollama_rewriter(os.getenv("OLLAMA_URL", "http://localhost:11434"), os.environ["OLLAMA_MODEL"])
+else:
+    llm = None
 
 
 def allowed(update: Update) -> bool:
@@ -106,6 +110,8 @@ def main():
     log.info("Planner bot running. Database: %s. Access: %s.",
              "Postgres (DATABASE_URL)" if os.getenv("DATABASE_URL") else db_path(),
              "private" if ALLOWED else "open to anyone")
+    log.info("AI interpreter: %s", "Claude" if os.getenv("ANTHROPIC_API_KEY")
+             else "Ollama" if os.getenv("OLLAMA_MODEL") else "off")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
 
 

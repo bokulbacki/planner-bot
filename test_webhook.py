@@ -2,10 +2,12 @@
 The Flask endpoint tests are skipped automatically if Flask isn't installed."""
 import datetime as dt
 import importlib
+import json
 import os
 import unittest
 from unittest import mock
 
+import core
 import webhook
 from core import Store
 
@@ -91,6 +93,71 @@ class WebhookLogicTests(unittest.TestCase):
         self.assertEqual(seen["setWebhook"]["secret_token"], webhook.webhook_key(SECRET))
         self.assertEqual(r["bot_link"], "https://t.me/my_planner_bot")
         self.assertEqual(r["cron_url"], f"https://x.vercel.app/api/tick?key={webhook.cron_key(SECRET)}")
+
+
+class FakeResponse:
+    def __init__(self, payload): self.payload = payload
+    def read(self): return json.dumps(self.payload).encode()
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+class ClaudeInterpreterTests(unittest.TestCase):
+    def setUp(self):
+        self.s = Store(":memory:")
+        self.addCleanup(self.s.db.close)
+        webhook.handle_update(self.s, upd("add fix passenger left window, add drop off donations"))
+
+    def claude_says(self, text, sent=None):
+        def fake_urlopen(req, timeout=None):
+            if sent is not None:
+                sent.append((req.full_url, dict(req.header_items()), json.loads(req.data)))
+            return FakeResponse({"content": [{"type": "text", "text": text}]})
+        return mock.patch("urllib.request.urlopen", fake_urlopen)
+
+    def test_messy_message_is_translated_and_applied(self):
+        sent = []
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("done 1\nmove 2 to saturday", sent):
+            r = webhook.handle_update(self.s, upd("knocked out the window thing and the donations can wait til the weekend"), llm=llm)
+        self.assertIn("✅ fix passenger left window", r["text"])
+        self.assertIn("📅 drop off donations → Sat", r["text"])
+        url, headers, body = sent[0]
+        self.assertEqual(url, "https://api.anthropic.com/v1/messages")
+        self.assertEqual(headers.get("X-api-key"), "sk-test")
+        self.assertEqual(body["model"], "claude-haiku-5-5")
+        self.assertIn("1. fix passenger left window", body["messages"][0]["content"])
+
+    def test_clear_messages_never_call_claude(self):
+        calls = []
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("done 2", calls):
+            webhook.handle_update(self.s, upd("done 1"), llm=llm)
+        self.assertEqual(calls, [])
+
+    def test_none_and_failures_fall_back_to_rules(self):
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("NONE"):
+            r = webhook.handle_update(self.s, upd("buy stamps"), llm=llm)
+        self.assertIn("➕ buy stamps", r["text"])            # same as without AI
+        def boom(req, timeout=None): raise OSError("network down")
+        with mock.patch("urllib.request.urlopen", boom):
+            r = webhook.handle_update(self.s, upd("call the bank"), llm=llm)
+        self.assertIn("➕ call the bank", r["text"])
+
+    def test_ai_output_still_goes_through_the_rules(self):
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("DROP TABLE tasks; delete everything"):
+            r = webhook.handle_update(self.s, upd("wipe it all please"), llm=llm)
+        self.assertEqual(len(self.s.open_tasks(42)), 2)       # nothing deleted
+        self.assertNotIn("🗑", r["text"])
+        self.assertIn("couldn't find", r["text"])
+
+    def test_make_llm_only_with_key(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(webhook.make_llm())
+        with mock.patch.dict(os.environ, {"Anthropic_Api_Key": "sk-x"}, clear=True):
+            self.assertIsNotNone(webhook.make_llm())
 
 
 try:

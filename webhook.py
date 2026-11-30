@@ -19,7 +19,7 @@ import re
 import urllib.error
 import urllib.request
 
-from core import Store, handle_message, scheduled_messages, welcome
+from core import Store, claude_rewriter, handle_message, scheduled_messages, welcome
 
 TELEGRAM_LIMIT = 4096
 
@@ -83,6 +83,12 @@ def make_store() -> Store:
                  default_evening=env("EVENING_TIME", "20:00"))
 
 
+def make_llm():
+    """The AI interpreter, if ANTHROPIC_API_KEY is set; otherwise None (rules only)."""
+    key = env("ANTHROPIC_API_KEY")
+    return claude_rewriter(key, env("CLAUDE_MODEL") or "claude-haiku-5-5") if key else None
+
+
 def allowed_ids() -> set[int]:
     return {int(x) for x in env("ALLOWED_USER_IDS").replace(" ", "").split(",") if x}
 
@@ -113,7 +119,7 @@ def fit(text: str) -> str:
 
 
 # ---------------------------------------------------------------- handlers
-def handle_update(store: Store, update: dict, allowed: set[int] | None = None) -> dict | None:
+def handle_update(store: Store, update: dict, allowed: set[int] | None = None, llm=None) -> dict | None:
     """Turn one Telegram update into a reply. The reply is returned in the webhook
     response itself, so there's no second round trip to Telegram."""
     msg = update.get("message") or update.get("edited_message")
@@ -127,7 +133,7 @@ def handle_update(store: Store, update: dict, allowed: set[int] | None = None) -
     if re.match(r"^/start(@\w+)?(\s|$)", text.strip()):
         reply = welcome(store, chat)
     else:
-        reply = handle_message(store, chat, text)
+        reply = handle_message(store, chat, text, llm=llm)
     return {"method": "sendMessage", "chat_id": chat, "text": fit(reply)}
 
 

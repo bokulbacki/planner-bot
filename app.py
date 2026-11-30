@@ -43,6 +43,7 @@ def health():
         missing.append("DATABASE_URL")
     return jsonify({"ok": True, "service": "planner-bot", "configured": not missing,
                     "missing": missing,
+                    "ai_interpreter": "claude" if env("ANTHROPIC_API_KEY") else "off",
                     "hint": f"Add {', '.join(missing)} in Vercel, then redeploy" if missing else None})
 
 
@@ -53,7 +54,7 @@ def telegram_webhook():
         return jsonify({"ok": False}), 401
     update = request.get_json(silent=True) or {}
     try:
-        reply = with_store(lambda s: webhook.handle_update(s, update, webhook.allowed_ids()))
+        reply = with_store(lambda s: webhook.handle_update(s, update, webhook.allowed_ids(), webhook.make_llm()))
     except Exception:
         log.exception("Failed to handle update")
         # Answer 200 so Telegram doesn't keep re-sending the same message.
