@@ -928,7 +928,12 @@ def claude_rewriter(api_key: str, model: str = CLAUDE_MODEL, timeout: float = 12
             return _clean_llm_output("".join(
                 b.get("text", "") for b in data.get("content", []) if b.get("type") == "text"))
         except urllib.error.HTTPError as e:
-            log.warning("ai: Claude API returned HTTP %s", e.code)
+            try:
+                err = json.loads(e.read()).get("error", {})
+                why = f"{err.get('type', '?')}: {str(err.get('message', ''))[:200]}"
+            except Exception:
+                why = "no details"
+            log.warning("ai: Claude API returned HTTP %s (%s)", e.code, why)
             return None          # any problem: behave as if there were no AI
         except Exception as e:
             log.warning("ai: Claude API call failed (%s)", type(e).__name__)
