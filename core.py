@@ -69,6 +69,11 @@ class Store:
         if self.pg:
             for col, typ in CHAT_COLUMNS.items():
                 self._x(f"ALTER TABLE chats ADD COLUMN IF NOT EXISTS {col} {typ}")
+            # Supabase exposes tables through its public REST API. Row-level security with no
+            # policies blocks that API completely; the bot connects as the table owner, so it
+            # still has full access.
+            for t in ("tasks", "shown", "chats"):
+                self._x(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")
         else:
             have = {r[1] for r in self.db.execute("PRAGMA table_info(chats)")}
             for col, typ in CHAT_COLUMNS.items():

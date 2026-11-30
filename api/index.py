@@ -41,10 +41,12 @@ def env(name):
 
 @app.get("/")
 def health():
-    ready = all(env(k) for k in ("TELEGRAM_BOT_TOKEN", "DATABASE_URL", "APP_SECRET"))
-    return jsonify({"ok": True, "service": "planner-bot",
-                    "configured": ready,
-                    "hint": None if ready else "Set TELEGRAM_BOT_TOKEN, DATABASE_URL and APP_SECRET in Vercel"})
+    missing = [k for k in ("TELEGRAM_BOT_TOKEN", "APP_SECRET") if not env(k)]
+    if not webhook.database_url():
+        missing.append("DATABASE_URL")
+    return jsonify({"ok": True, "service": "planner-bot", "configured": not missing,
+                    "missing": missing,
+                    "hint": f"Add {', '.join(missing)} in Vercel, then redeploy" if missing else None})
 
 
 @app.post("/api/telegram")
@@ -82,7 +84,7 @@ def setup():
     secret, token = env("APP_SECRET"), env("TELEGRAM_BOT_TOKEN")
     if not webhook.check(request.args.get("key"), secret):
         return jsonify({"ok": False, "error": "Add ?key=<your APP_SECRET> to the URL"}), 401
-    if not token or not env("DATABASE_URL"):
-        return jsonify({"ok": False, "error": "Set TELEGRAM_BOT_TOKEN and DATABASE_URL in Vercel first"}), 400
+    if not token or not webhook.database_url():
+        return jsonify({"ok": False, "error": "Set TELEGRAM_BOT_TOKEN and a database (DATABASE_URL) in Vercel first"}), 400
     with_store(lambda s: None)        # creates the tables and proves the database connection works
     return jsonify(webhook.setup(token, f"https://{request.host}", secret))

@@ -34,6 +34,14 @@ class WebhookLogicTests(unittest.TestCase):
         self.assertIsNone(webhook.handle_update(self.s, {"update_id": 2, "message": {"chat": {"id": 1}}}))
         self.assertIsNone(webhook.handle_update(self.s, upd("hi", uid=7), allowed={1}))
 
+    def test_database_url_fallbacks(self):
+        with mock.patch.dict(os.environ, {"POSTGRES_URL": "postgres://u:p@h:6543/postgres?sslmode=require&supa=base-pooler.x"}, clear=True):
+            self.assertEqual(webhook.database_url(), "postgres://u:p@h:6543/postgres?sslmode=require")
+        with mock.patch.dict(os.environ, {"DATABASE_URL": "postgresql://a@b/c", "POSTGRES_URL": "postgres://x"}, clear=True):
+            self.assertEqual(webhook.database_url(), "postgresql://a@b/c")
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(webhook.database_url(), "")
+
     def test_long_reply_is_trimmed(self):
         self.assertLessEqual(len(webhook.fit("x\n" * 5000)), webhook.TELEGRAM_LIMIT)
 

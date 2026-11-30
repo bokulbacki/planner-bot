@@ -45,10 +45,28 @@ def check(given: str | None, expected: str) -> bool:
 
 
 # ---------------------------------------------------------------- config
+# Query options some tools add to Postgres URLs that the database driver doesn't understand.
+_NON_LIBPQ = {"supa", "pgbouncer", "connection_limit", "pool_timeout", "schema"}
+
+
+def database_url() -> str:
+    """DATABASE_URL if set; otherwise the variable Vercel's Supabase integration adds."""
+    for name in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL"):
+        url = os.environ.get(name, "").strip()
+        if url:
+            break
+    else:
+        return ""
+    base, _, query = url.partition("?")
+    keep = [kv for kv in query.split("&") if kv and kv.split("=", 1)[0] not in _NON_LIBPQ]
+    return base + ("?" + "&".join(keep) if keep else "")
+
+
 def make_store() -> Store:
-    url = os.environ.get("DATABASE_URL")
+    url = database_url()
     if not url:
-        raise RuntimeError("DATABASE_URL is not set (use Supabase's Transaction pooler connection string)")
+        raise RuntimeError("No database configured: set DATABASE_URL (Supabase's Transaction pooler "
+                           "connection string) or connect Supabase to this Vercel project")
     return Store(url,
                  default_tz=os.getenv("TIMEZONE", "America/Chicago"),
                  default_morning=os.getenv("MORNING_TIME", "07:00"),
