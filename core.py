@@ -1,0 +1,628 @@
+"""
+core.py - task storage, plain-English command parsing and message formatting
+for the Telegram planner bot.
+
+Standard library only, so it can be tested without Telegram (see test_core.py).
+"""
+from __future__ import annotations
+
+import datetime as dt
+import difflib
+import json
+import re
+import sqlite3
+import urllib.request
+from dataclasses import dataclass, field
+
+# =========================================================================
+# Storage
+# =========================================================================
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks(
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id    INTEGER NOT NULL,
+    title      TEXT    NOT NULL,
+    due        TEXT,                          -- ISO date, NULL = anytime
+    status     TEXT    NOT NULL DEFAULT 'todo',  -- todo | doing | done
+    priority   INTEGER NOT NULL DEFAULT 1,       -- 0 low, 1 normal, 2 high
+    created_at TEXT    NOT NULL,
+    done_at    TEXT
+);
+-- The numbers the user last saw, so "done 2" means the 2nd item on screen.
+CREATE TABLE IF NOT EXISTS shown(
+    chat_id INTEGER, pos INTEGER, task_id INTEGER,
+    PRIMARY KEY(chat_id, pos)
+);
+CREATE TABLE IF NOT EXISTS chats(
+    chat_id INTEGER PRIMARY KEY, subscribed INTEGER NOT NULL DEFAULT 1
+);
+"""
+
+
+class Store:
+    def __init__(self, path: str = "tasks.db"):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript(SCHEMA)
+
+    # ---- tasks
+    def add(self, chat, title, due=None, priority=1) -> int:
+        cur = self.db.execute(
+            "INSERT INTO tasks(chat_id,title,due,priority,created_at) VALUES(?,?,?,?,?)",
+            (chat, title, due.isoformat() if due else None, priority,
+             dt.datetime.now().isoformat(timespec="seconds")))
+        self.db.commit()
+        return cur.lastrowid
+
+    def get(self, chat, tid):
+        return self.db.execute(
+            "SELECT * FROM tasks WHERE chat_id=? AND id=?", (chat, tid)).fetchone()
+
+    def update(self, chat, tid, **fields):
+        for k, v in fields.items():
+            if isinstance(v, dt.date):
+                fields[k] = v.isoformat()
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self.db.execute(f"UPDATE tasks SET {cols} WHERE chat_id=? AND id=?",
+                        (*fields.values(), chat, tid))
+        self.db.commit()
+
+    def delete(self, chat, tid):
+        self.db.execute("DELETE FROM tasks WHERE chat_id=? AND id=?", (chat, tid))
+        self.db.commit()
+
+    def open_tasks(self, chat):
+        return self.db.execute(
+            "SELECT * FROM tasks WHERE chat_id=? AND status!='done' "
+            "ORDER BY due IS NULL, due, priority DESC, id", (chat,)).fetchall()
+
+    def recent_done(self, chat, limit=30):
+        return self.db.execute(
+            "SELECT * FROM tasks WHERE chat_id=? AND status='done' "
+            "ORDER BY done_at DESC, id DESC LIMIT ?", (chat, limit)).fetchall()
+
+    def done_on(self, chat, day: dt.date):
+        return self.db.execute(
+            "SELECT * FROM tasks WHERE chat_id=? AND status='done' AND done_at=? ORDER BY id",
+            (chat, day.isoformat())).fetchall()
+
+    # ---- numbering shown to the user
+    def set_shown(self, chat, ids):
+        self.db.execute("DELETE FROM shown WHERE chat_id=?", (chat,))
+        self.db.executemany("INSERT INTO shown VALUES(?,?,?)",
+                            [(chat, i + 1, t) for i, t in enumerate(ids)])
+        self.db.commit()
+
+    def shown(self, chat) -> dict[int, int]:
+        rows = self.db.execute("SELECT pos, task_id FROM shown WHERE chat_id=?", (chat,))
+        return {r[0]: r[1] for r in rows}
+
+    # ---- subscriptions (who gets the daily messages)
+    def subscribe(self, chat, on=True):
+        self.db.execute(
+            "INSERT INTO chats(chat_id, subscribed) VALUES(?,?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET subscribed=excluded.subscribed",
+            (chat, int(on)))
+        self.db.commit()
+
+    def subscribers(self):
+        return [r[0] for r in self.db.execute("SELECT chat_id FROM chats WHERE subscribed=1")]
+
+
+# =========================================================================
+# Dates and priorities
+# =========================================================================
+
+_WEEKDAYS = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+
+DATE_PHRASE = (
+    r"(?:today|tonight|tomorrow|tmrw|tmr|next\s+week|this\s+weekend|weekend"
+    r"|in\s+\d+\s+(?:days?|weeks?)"
+    r"|(?:next\s+)?(?:mon|tues?|weds?|thu(?:rs?)?|fri|sat|sun)(?:day|nesday|sday|urday)?"
+    r"|\d{4}-\d{1,2}-\d{1,2}"
+    r"|\d{1,2}/\d{1,2}(?:/\d{2,4})?)"
+)
+# A date phrase at the END of a clause, optionally introduced by on/by/due/for.
+DATE_TAIL = re.compile(
+    rf"(?:^|\s+)(?:(?:on|by|due|for|until)\s+)?(?P<d>{DATE_PHRASE})\s*$", re.I)
+# A priority marker at the END of a clause.
+PRIO_TAIL = re.compile(
+    r"\s*(?:\(?\b(?:(?P<w>high|top|low)\s+(?:priority|pri)|(?P<u>urgent))\b\)?"
+    r"|(?P<bang>!+)|\b(?P<p>p[123])\b)\s*$", re.I)
+
+
+def parse_date(s: str, today: dt.date) -> dt.date | None:
+    s = re.sub(r"\s+", " ", s.strip().lower())
+    if s in ("today", "tonight"):
+        return today
+    if s in ("tomorrow", "tmrw", "tmr"):
+        return today + dt.timedelta(days=1)
+    if s == "next week":                                   # next Monday
+        return today + dt.timedelta(days=7 - today.weekday())
+    if s in ("weekend", "this weekend"):                   # coming Saturday
+        return today + dt.timedelta(days=(5 - today.weekday()) % 7)
+    m = re.fullmatch(r"in (\d+) (day|week)s?", s)
+    if m:
+        return today + dt.timedelta(days=int(m[1]) * (7 if m[2] == "week" else 1))
+    m = re.fullmatch(r"(next )?([a-z]+)", s)
+    if m and m[2][:3] in _WEEKDAYS:
+        target = _WEEKDAYS[m[2][:3]]
+        if m[1]:  # "next friday" = Friday of next week
+            monday = today + dt.timedelta(days=7 - today.weekday())
+            return monday + dt.timedelta(days=target)
+        return today + dt.timedelta(days=((target - today.weekday()) % 7) or 7)
+    try:
+        if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", s):
+            y, mo, d = map(int, s.split("-"))
+            return dt.date(y, mo, d)
+        m = re.fullmatch(r"(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", s)
+        if m:
+            y = int(m[3]) if m[3] else today.year
+            y = y + 2000 if y < 100 else y
+            d = dt.date(y, int(m[1]), int(m[2]))
+            if not m[3] and d < today:
+                d = d.replace(year=d.year + 1)
+            return d
+    except ValueError:
+        return None
+    return None
+
+
+def extract_meta(text: str, today: dt.date):
+    """Pull a trailing due date and priority off a task title.
+    'call mom tomorrow !' -> ('call mom', <tomorrow>, 2)"""
+    title, due, prio = text.strip(), None, None
+    changed = True
+    while changed:
+        changed = False
+        m = PRIO_TAIL.search(title)
+        if prio is None and m and title[:m.start()].strip():
+            if m["bang"] or m["u"] or (m["w"] and m["w"].lower() in ("high", "top")) \
+                    or (m["p"] and m["p"].lower() == "p1"):
+                prio = 2
+            elif (m["w"] and m["w"].lower() == "low") or (m["p"] and m["p"].lower() == "p3"):
+                prio = 0
+            else:
+                prio = 1
+            title, changed = title[:m.start()].rstrip(" -:,"), True
+            continue
+        m = DATE_TAIL.search(title)
+        if due is None and m and title[:m.start()].strip():
+            d = parse_date(m["d"], today)
+            if d:
+                due, title, changed = d, title[:m.start()].rstrip(" -:,"), True
+    return title.strip(), due, prio
+
+
+def fmt_due(d: dt.date, today: dt.date) -> str:
+    delta = (d - today).days
+    if delta == 0:
+        return "today"
+    if delta == 1:
+        return "tomorrow"
+    if delta == -1:
+        return "yesterday"
+    if 1 < abs(delta) < 7:
+        return d.strftime("%a")
+    return d.strftime("%b %-d")
+
+
+# =========================================================================
+# Parsing messages into actions
+# =========================================================================
+
+V_ADD = r"(?:(?:add|new|todo|task|remind me to|remember to)(?=\s|:)|\+)"
+V_DONE = r"(?:done|did|finished|finish|completed|complete|checked|check|x|✅|✔️|✔)"
+V_DOING = r"(?:working on|started|starting|start|doing|wip|began|begin)"
+V_REOPEN = r"(?:not done|undone|undo|reopen|uncheck)"
+V_DEL = r"(?:delete|del|remove|rm|drop|cancel|scratch|nvm)"
+V_MOVE = r"(?:reschedule|postpone|snooze|move|push|bump|defer)"
+V_RENAME = r"(?:rename|edit|change)"
+V_PRIO = r"(?:prioritize|prioritise|star)"
+END = r"(?=\s|:|$)"
+
+ALL_VERBS = "|".join(v for v in (V_ADD, V_DONE, V_DOING, V_REOPEN, V_DEL, V_MOVE, V_RENAME, V_PRIO))
+
+RE_LIST = re.compile(
+    r"^(?:list|ls|today|tasks|todo|agenda|show|show list|what'?s (?:on|up|today|left)"
+    r"|what do i have(?: today)?|\?)$", re.I)
+RE_ALL = re.compile(r"^(?:all|everything|upcoming|week|this week|show all|list all)$", re.I)
+RE_HELP = re.compile(r"^(?:help|commands|how does this work|start)$", re.I)
+RE_RECAP = re.compile(r"^(?:recap|summary|how did i do|progress)$", re.I)
+RE_ROLL = re.compile(r"^(?:roll|roll over|rollover|carry over)$", re.I)
+RE_NOOP = re.compile(
+    r"^(?:thanks|thank you|thx|ty|ok|okay|k|cool|great|nice|perfect|got it|sounds good|👍|🙏)[.! ]*$",
+    re.I)
+
+RE_ADD = re.compile(rf"^{V_ADD}\s*:?\s*(?P<rest>.+)$", re.I)
+RE_MOVE = re.compile(rf"^{V_MOVE}{END}\s*:?\s*(?P<rest>.+)$", re.I)
+RE_MOVE_DATE = re.compile(rf"^(?P<ref>.+?)\s+(?:(?:to|until|till|on|for)\s+)?(?P<d>{DATE_PHRASE})$", re.I)
+RE_RENAME = re.compile(rf"^{V_RENAME}{END}\s+(?P<ref>.+?)\s+to\s+(?P<t>.+)$", re.I)
+RE_PRIO_VERB = re.compile(rf"^{V_PRIO}{END}\s+(?P<ref>.+)$", re.I)
+RE_PRIO_POST = re.compile(
+    r"^(?P<ref>.+?)\s+(?:is\s+)?(?P<w>high|urgent|top|low|normal)(?:\s+(?:priority|pri))?$", re.I)
+RE_PREFIX = [(kind, re.compile(rf"^{v}{END}\s*:?\s*(?P<ref>.+)$", re.I)) for kind, v in
+             (("reopen", V_REOPEN), ("done", V_DONE), ("doing", V_DOING), ("delete", V_DEL))]
+RE_POSTFIX = re.compile(
+    r"^(?P<ref>.+?)\s+(?:is\s+|are\s+)?(?P<v>done|finished|complete|completed|in progress"
+    r"|started|wip|deleted|cancelled|canceled)$", re.I)
+POSTFIX_KIND = {"done": "done", "finished": "done", "complete": "done", "completed": "done",
+                "in progress": "doing", "started": "doing", "wip": "doing",
+                "deleted": "delete", "cancelled": "delete", "canceled": "delete"}
+RE_NUMS = re.compile(r"^#?\d+(?:\s*-\s*\d+)?(?:\s*(?:,|&|and|\s)\s*#?\d+(?:\s*-\s*\d+)?)*$", re.I)
+
+REF_KINDS = {"done", "doing", "reopen", "delete", "move", "rename", "prio"}
+MUTATING = REF_KINDS | {"add", "roll"}
+
+
+@dataclass
+class Action:
+    kind: str                 # add/done/doing/reopen/delete/move/rename/prio/list/all/help/recap/roll/noop/unknown
+    ref: str = ""             # "2", "1-3", or words like "the report"
+    title: str = ""
+    due: dt.date | None = None
+    priority: int | None = None
+    raw: str = ""
+    ids: list = field(default_factory=list)
+    error: str = ""
+
+
+def split_clauses(text: str) -> list[str]:
+    # Split on commas/semicolons/newlines, and on "and"/"then" when a new verb follows.
+    parts = re.split(r"[,;\n]+", text)
+    out = []
+    for p in parts:
+        out += re.split(rf"\s+(?:and|&|then|also|plus)\s+(?=(?:{ALL_VERBS}){END})", p, flags=re.I)
+    cleaned = []
+    for c in out:
+        c = re.sub(r"^\s*(?:and|then|also|plus|&)\s+", "", c.strip(), flags=re.I)
+        c = c.rstrip(".").strip()
+        if c:
+            cleaned.append(c)
+    return cleaned
+
+
+def parse_clause(c: str, today: dt.date, matches) -> Action:
+    """matches(ref) -> bool: does this reference point at a real task?
+    Used so loose forms like 'report done' don't misfire."""
+    if RE_LIST.match(c):
+        return Action("list", raw=c)
+    if RE_ALL.match(c):
+        return Action("all", raw=c)
+    if RE_HELP.match(c):
+        return Action("help", raw=c)
+    if RE_RECAP.match(c):
+        return Action("recap", raw=c)
+    if RE_ROLL.match(c):
+        return Action("roll", raw=c)
+    if RE_NOOP.match(c):
+        return Action("noop", raw=c)
+
+    m = RE_ADD.match(c)
+    if m:
+        title, due, prio = extract_meta(m["rest"], today)
+        return Action("add", title=title, due=due, priority=prio, raw=c)
+
+    m = RE_MOVE.match(c)
+    if m:
+        md = RE_MOVE_DATE.match(m["rest"])
+        if md and parse_date(md["d"], today):
+            return Action("move", ref=md["ref"], due=parse_date(md["d"], today), raw=c)
+        return Action("move", ref=m["rest"], due=today + dt.timedelta(days=1), raw=c)
+
+    m = RE_RENAME.match(c)
+    if m:
+        return Action("rename", ref=m["ref"], title=m["t"].strip(), raw=c)
+
+    m = RE_PRIO_VERB.match(c)
+    if m:
+        return Action("prio", ref=m["ref"], priority=2, raw=c)
+
+    for kind, rx in RE_PREFIX:
+        m = rx.match(c)
+        if m:
+            return Action(kind, ref=m["ref"], raw=c)
+
+    m = RE_POSTFIX.match(c)
+    if m and matches(m["ref"]):
+        return Action(POSTFIX_KIND[m["v"].lower()], ref=m["ref"], raw=c)
+
+    m = RE_PRIO_POST.match(c)
+    if m and matches(m["ref"]):
+        w = m["w"].lower()
+        return Action("prio", ref=m["ref"], priority={"low": 0, "normal": 1}.get(w, 2), raw=c)
+
+    if RE_NUMS.match(c):
+        return Action("refs-only", ref=c, raw=c)
+    return Action("unknown", raw=c)
+
+
+def parse_message(text: str, today: dt.date, matches=lambda r: True) -> list[Action]:
+    actions: list[Action] = []
+    for c in split_clauses(text):
+        a = parse_clause(c, today, matches)
+        prev = actions[-1] if actions else None
+        # "done 2, 4"  -> the bare "4" inherits "done"
+        if a.kind == "refs-only":
+            if prev and prev.kind in REF_KINDS - {"rename"}:
+                a = Action(prev.kind, ref=c, due=prev.due, priority=prev.priority, raw=c)
+            else:
+                a = Action("unknown", raw=c)
+        # "add eggs, milk, bread" -> each item is an add
+        elif a.kind == "unknown" and prev and prev.kind == "add" and not c.endswith("?"):
+            title, due, prio = extract_meta(c, today)
+            a = Action("add", title=title, due=due, priority=prio, raw=c)
+        actions.append(a)
+    return actions
+
+
+# =========================================================================
+# Resolving "2" / "the report" to task ids
+# =========================================================================
+
+class Resolver:
+    def __init__(self, store: Store, chat: int):
+        self.store, self.chat = store, chat
+        self.shown = store.shown(chat)
+
+    def resolve(self, ref: str, include_done=False) -> tuple[list[int], str]:
+        ref = ref.strip()
+        if RE_NUMS.match(ref):
+            nums = []
+            for part in re.findall(r"\d+(?:\s*-\s*\d+)?", ref):
+                if "-" in part:
+                    a, b = (int(x) for x in part.split("-"))
+                    nums += list(range(min(a, b), max(a, b) + 1))
+                else:
+                    nums.append(int(part))
+            missing = [n for n in nums if n not in self.shown]
+            if missing:
+                return [], f"There's no #{missing[0]} on your list. Send 'list' to see current numbers."
+            return [self.shown[n] for n in nums], ""
+
+        pool = list(self.store.open_tasks(self.chat))
+        if include_done:
+            pool += list(self.store.recent_done(self.chat))
+        q = re.sub(r"^(?:the|my|a|an)\s+", "", ref.lower()).strip(" \"'")
+        if not q:
+            return [], "Which task?"
+        exact = [t for t in pool if t["title"].lower() == q]
+        if exact:
+            return [exact[0]["id"]], ""
+        subs = [t for t in pool if q in t["title"].lower()]
+        if len(subs) == 1:
+            return [subs[0]["id"]], ""
+        if len(subs) > 1:
+            names = "; ".join(t["title"] for t in subs[:4])
+            return [], f"'{ref}' matches more than one task ({names}). Use the number instead."
+        words = [w for w in re.findall(r"\w+", q) if len(w) > 2]
+        if words:
+            hits = [t for t in pool if all(w in t["title"].lower() for w in words)]
+            if len(hits) == 1:
+                return [hits[0]["id"]], ""
+        titles = {t["title"].lower(): t["id"] for t in pool}
+        close = difflib.get_close_matches(q, titles.keys(), n=1, cutoff=0.6)
+        if close:
+            return [titles[close[0]]], ""
+        return [], f"I couldn't find a task matching '{ref}'."
+
+    def matches(self, ref: str) -> bool:
+        ids, _ = self.resolve(ref, include_done=True)
+        return bool(ids)
+
+
+# =========================================================================
+# Formatting
+# =========================================================================
+
+def fmt_task(t, today, show_due=True) -> str:
+    icon = "🔄 " if t["status"] == "doing" else ("🔴 " if t["priority"] == 2 else "")
+    s = f"{icon}{t['title']}"
+    if t["priority"] == 0:
+        s += " (low)"
+    if show_due and t["due"]:
+        s += f" · {fmt_due(dt.date.fromisoformat(t['due']), today)}"
+    return s
+
+
+def agenda(store: Store, chat: int, today: dt.date, include_upcoming=False, remember=True) -> str:
+    iso = today.isoformat()
+    tasks = store.open_tasks(chat)
+    overdue = [t for t in tasks if t["due"] and t["due"] < iso]
+    todays = [t for t in tasks if t["due"] == iso]
+    anytime = [t for t in tasks if not t["due"]]
+    upcoming = [t for t in tasks if t["due"] and t["due"] > iso]
+    sections = [("⚠️ Overdue", overdue, True), (f"📅 Today ({today.strftime('%a %b %-d')})", todays, False),
+                ("🗂 Anytime", anytime, False)]
+    if include_upcoming:
+        sections.append(("🔜 Upcoming", upcoming, True))
+    lines, ids = [], []
+    for name, items, show_due in sections:
+        if not items:
+            continue
+        if lines:
+            lines.append("")
+        lines.append(name)
+        for t in items:
+            ids.append(t["id"])
+            lines.append(f"{len(ids)}. {fmt_task(t, today, show_due)}")
+    if remember:
+        store.set_shown(chat, ids)
+    if not ids:
+        msg = "🎉 Nothing due. Add something with 'add …'."
+        if upcoming and not include_upcoming:
+            msg += f"\n({len(upcoming)} upcoming. Send 'all' to see them.)"
+        return msg
+    if upcoming and not include_upcoming:
+        lines.append(f"\n+{len(upcoming)} upcoming. Send 'all' to see them.")
+    return "\n".join(lines)
+
+
+def recap(store: Store, chat: int, today: dt.date) -> str:
+    done = store.done_on(chat, today)
+    lines = [f"🌙 Evening check-in: {len(done)} done today"]
+    lines += [f"✅ {t['title']}" for t in done]
+    iso = today.isoformat()
+    left = [t for t in store.open_tasks(chat) if t["due"] and t["due"] <= iso]
+    if left:
+        lines += ["", f"Still open for today: {len(left)}. Reply 'roll' to push them to tomorrow.", ""]
+    lines.append(agenda(store, chat, today))
+    return "\n".join(lines)
+
+
+HELP = """Here's what I understand. Combine with commas or "and":
+
+➕ add call dentist tomorrow
+➕ add finish report fri !   (! = high priority)
+✅ done 2   ·   done 1-3   ·   report done
+🔄 start 3   ·   report in progress
+📅 move 2 to friday   ·   push 4   (→ tomorrow)
+✏️ rename 2 to call Dr. Lee
+🔴 prioritize 3   ·   2 low priority
+↩️ undo 2   (reopen a finished task)
+🗑 delete 5
+📋 list   ·   all   ·   recap   ·   roll   (move today's leftovers to tomorrow)
+
+Dates: today, tomorrow, mon–sun, next fri, in 3 days, next week, 12/15
+Example: done 1 and 3, push 2 to thursday, add gym tonight"""
+
+
+# =========================================================================
+# Main entry: one incoming message -> one reply
+# =========================================================================
+
+def handle_message(store: Store, chat: int, text: str, today: dt.date, llm=None) -> str:
+    text = re.sub(r"^/(\w+)(@\w+)?", r"\1", text.strip())   # "/list@MyBot" -> "list"
+    if not store.shown(chat):
+        agenda(store, chat, today)                           # make sure numbers exist
+    res = Resolver(store, chat)
+    actions = parse_message(text, today, res.matches)
+
+    if llm and any(a.kind == "unknown" for a in actions):
+        rewritten = llm(text, agenda(store, chat, today, remember=False), today)
+        if rewritten:
+            alt = parse_message(rewritten, today, res.matches)
+            if alt and not any(a.kind == "unknown" for a in alt):
+                actions = alt
+
+    # Resolve every reference BEFORE changing anything, so numbers stay stable.
+    for a in actions:
+        if a.kind in REF_KINDS:
+            a.ids, a.error = res.resolve(a.ref, include_done=(a.kind == "reopen"))
+
+    out, changed = [], False
+    for a in actions:
+        if a.error:
+            out.append(f"❓ {a.error}")
+            continue
+        k = a.kind
+        if k == "unknown":
+            if a.raw.endswith("?"):
+                out.append("🤔 I didn't catch that. Send 'help' for examples.")
+                continue
+            title, due, prio = extract_meta(a.raw, today)
+            k, a.title, a.due, a.priority = "add", title, due, prio
+        if k == "add":
+            if not a.title:
+                out.append("❓ Add what?")
+                continue
+            store.add(chat, a.title, a.due, 1 if a.priority is None else a.priority)
+            when = f" · {fmt_due(a.due, today)}" if a.due else ""
+            flag = " 🔴" if a.priority == 2 else ""
+            out.append(f"➕ {a.title}{when}{flag}")
+            changed = True
+        elif k in ("done", "doing", "reopen", "delete", "move", "prio"):
+            for tid in a.ids:
+                t = store.get(chat, tid)
+                if not t:
+                    continue
+                if k == "done":
+                    store.update(chat, tid, status="done", done_at=today)
+                    out.append(f"✅ {t['title']}")
+                elif k == "doing":
+                    store.update(chat, tid, status="doing")
+                    out.append(f"🔄 {t['title']}: in progress")
+                elif k == "reopen":
+                    store.update(chat, tid, status="todo", done_at=None)
+                    out.append(f"↩️ Reopened: {t['title']}")
+                elif k == "delete":
+                    store.delete(chat, tid)
+                    out.append(f"🗑 {t['title']}")
+                elif k == "move":
+                    store.update(chat, tid, due=a.due)
+                    out.append(f"📅 {t['title']} → {fmt_due(a.due, today)}")
+                elif k == "prio":
+                    store.update(chat, tid, priority=a.priority)
+                    label = {0: "low", 1: "normal", 2: "high"}[a.priority]
+                    out.append(f"{'🔴' if a.priority == 2 else '•'} {t['title']}: {label} priority")
+            changed = True
+        elif k == "rename":
+            if len(a.ids) != 1:
+                out.append("❓ Rename one task at a time.")
+                continue
+            t = store.get(chat, a.ids[0])
+            store.update(chat, a.ids[0], title=a.title)
+            out.append(f"✏️ {t['title']} → {a.title}")
+            changed = True
+        elif k == "roll":
+            iso, n = today.isoformat(), 0
+            for t in store.open_tasks(chat):
+                if t["due"] and t["due"] <= iso:
+                    store.update(chat, t["id"], due=today + dt.timedelta(days=1))
+                    n += 1
+            out.append(f"➡️ Moved {n} task{'s' * (n != 1)} to tomorrow.")
+            changed = True
+        elif k == "list":
+            out.append(agenda(store, chat, today))
+        elif k == "all":
+            out.append(agenda(store, chat, today, include_upcoming=True))
+        elif k == "recap":
+            out.append(recap(store, chat, today))
+        elif k == "help":
+            out.append(HELP)
+        elif k == "noop" and len(actions) == 1:
+            out.append("👍")
+
+    if changed and not any(a.kind in ("list", "all", "recap") for a in actions):
+        out += ["", agenda(store, chat, today)]
+    return "\n".join(out).strip() or "👍"
+
+
+# =========================================================================
+# Optional: a local open-source LLM (Ollama) for messages the rules can't parse
+# =========================================================================
+
+LLM_PROMPT = """You convert a person's text message into commands for a to-do bot.
+Today is {today}. Their current numbered list:
+{listing}
+
+Allowed commands, one per line (use list numbers when the message refers to a listed task):
+add <title> [today|tomorrow|<weekday>|M/D] [!]
+done <n>
+start <n>
+undo <n>
+delete <n>
+move <n> to <today|tomorrow|weekday|M/D>
+rename <n> to <new title>
+prioritize <n>
+list
+
+Message: {text}
+
+Reply with ONLY the commands, one per line, nothing else."""
+
+
+def ollama_rewriter(url: str, model: str):
+    def rewrite(text: str, listing: str, today: dt.date) -> str | None:
+        prompt = LLM_PROMPT.format(today=today.strftime("%A %Y-%m-%d"), listing=listing, text=text)
+        body = json.dumps({"model": model, "prompt": prompt, "stream": False,
+                           "options": {"temperature": 0}}).encode()
+        req = urllib.request.Request(url.rstrip("/") + "/api/generate", body,
+                                     {"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as r:
+                return json.loads(r.read())["response"].strip()
+        except Exception:
+            return None
+    return rewrite
