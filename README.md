@@ -119,6 +119,7 @@ You should see `"webhook_connected": true`, your `bot_link`, and a `cron_url`.
 | `rename 2 to call Dr. Lee` | Edit the title |
 | `prioritize 3` · `2 low priority` | Change priority |
 | `undo 2` | Reopen a finished task |
+| `log ran 4 miles` · `log legs yesterday` | Record something you already did |
 | `delete 5` | Remove |
 | `list` · `all` · `recap` · `roll` · `help` | Views; `roll` moves today's leftovers to tomorrow |
 | `timezone eastern` · `morning 6:30am` · `evening off` · `settings` | Personal settings |
@@ -160,6 +161,10 @@ With a Claude key set, Claude reads every message except exact commands on list 
 The health page (`/`) shows `"ai_interpreter": "claude"` once it's on. It uses Claude Haiku 5.5 by default (set `CLAUDE_MODEL` to change it). Each message Claude reads is sent together with your current list; a typical month costs a few cents. Logs record only whether Claude was used, succeeded or failed, never message text.
 
 ## Your data and its history
+
+**Ask about your past.** "What workout did I do Monday?", "How many miles did I run this week?", "When did I last do legs?" Claude asks the bot for your completed tasks (last 180 days, with dates) only when a question needs them, then answers from that history, and says so if something isn't there.
+
+**Log what you did.** "Did legs today, squats 3x8 at 185" or `log ran 4.2 miles yesterday` is saved as already done on that date, with the details (muscle groups, sets, weights, distances, times) kept in the title so you can ask about them later.
 
 Nothing is ever erased. Deleting a task hides it from your lists but keeps it in the database (`status = 'deleted'`, with `deleted_at`), and `undo` brings it back. Every change to every task (added, finished, started, reopened, moved, renamed, priority, deleted) is recorded in the `task_events` table, with what changed from and to, and when.
 

@@ -4,7 +4,7 @@ import json
 import os
 import unittest
 
-from core import (Store, extract_meta, handle_message, parse_clock, parse_date, plain, recap,
+from core import (Store, extract_meta, handle_message, history_text, parse_clock, parse_date, plain, recap,
                   scheduled_messages, to_html)
 
 MON = dt.date(2026, 11, 30)   # a Monday
@@ -184,6 +184,16 @@ class HistoryTests(CaseInsensitive, unittest.TestCase):
                          ["added", "moved", "renamed", "priority", "started", "done", "reopened", "deleted"])
         renamed = json.loads(events[2]["detail"])
         self.assertEqual(renamed["title"], {"from": "Call the bank", "to": "Call the credit union"})
+
+    def test_log_records_done_items_with_dates(self):
+        r = self.say("log ran 3 miles, log chest and tris yesterday")
+        self.assertIn("📝 Logged: Ran 3 miles", r)
+        self.assertIn("📝 Logged: Chest and tris · yesterday", r)
+        self.assertEqual(self.s.open_tasks(CHAT), [])
+        done = {t["title"]: t["done_at"] for t in self.s.completed_since(CHAT, MON - dt.timedelta(days=7))}
+        self.assertEqual(done, {"Ran 3 miles": "2026-11-30", "Chest and tris": "2026-11-29"})
+        self.assertEqual(self.s.history(CHAT, self.s.recent_done(CHAT)[0]["id"])[-1]["action"], "done")
+        self.assertIn("2026-11-29 Sun  Chest and tris", history_text(self.s, CHAT, MON))
 
     def test_titles_are_tidied(self):
         r = self.say("add   pick up   dry cleaning.  ")

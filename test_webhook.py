@@ -228,6 +228,32 @@ class ClaudeInterpreterTests(CaseInsensitive, unittest.TestCase):
         self.assertIn("no internet or live data", sent[0][2]["system"])
         self.assertIn("Their time zone: America/Chicago", sent[0][2]["messages"][0]["content"])
 
+    def test_history_question_round_trip(self):
+        sent = []
+        webhook.handle_update(self.s, upd("log chest and tris"))
+        webhook.handle_update(self.s, upd("log ran 4.2 miles"))
+        answers = iter(["HISTORY", "REPLY: Today you did chest and tris, and ran 4.2 miles."])
+        def fake_urlopen(req, timeout=None):
+            sent.append(json.loads(req.data))
+            return FakeResponse({"content": [{"type": "text", "text": next(answers)}]})
+        llm = core.claude_rewriter("sk-test")
+        with mock.patch("urllib.request.urlopen", fake_urlopen):
+            r = webhook.handle_update(self.s, upd("what workout did I do today?"), llm=llm)
+        self.assertEqual(len(sent), 2)
+        self.assertNotIn("Chest and tris", sent[0]["messages"][0]["content"])   # no history unless needed
+        second = sent[1]["messages"][0]["content"]
+        self.assertIn("Chest and tris", second)
+        self.assertIn("Ran 4.2 miles", second)
+        self.assertIn("chest and tris, and ran 4.2 miles", r["text"])
+
+    def test_claude_logs_past_activity(self):
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("log Legs: squats 3x8 at 185 lb, lunges"):
+            r = webhook.handle_update(self.s, upd("did legs today, squats 3 sets of 8 at 185 and some lunges"), llm=llm)
+        self.assertIn("📝 Logged: Legs: squats 3x8 at 185 lb, lunges", r["text"])
+        self.assertEqual(len(self.s.open_tasks(42)), 2)                        # not added to the to-do list
+        self.assertIn("Legs: squats 3x8", core.history_text(self.s, 42, self.s.local_today(42)))
+
     def test_named_task_goes_to_claude(self):
         calls = []
         llm = core.claude_rewriter("sk-test")
