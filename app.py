@@ -19,15 +19,28 @@ log = logging.getLogger("planner")
 _store = None
 
 
+def connection_lost(e: Exception) -> bool:
+    """True for errors that mean the database connection itself is gone."""
+    try:
+        import psycopg
+    except ImportError:
+        return False
+    return isinstance(e, (psycopg.OperationalError, psycopg.InterfaceError))
+
+
 def with_store(fn):
-    """Reuse the database connection between requests; reconnect once if it dropped."""
+    """Reuse the database connection between requests; reconnect once if it dropped.
+    Other errors are not retried: the request may already have changed something, and
+    running it again would apply it twice."""
     global _store
     for attempt in (1, 2):
         try:
             if _store is None:
                 _store = webhook.make_store()
             return fn(_store)
-        except Exception:
+        except Exception as e:
+            if not connection_lost(e):
+                raise
             _store = None
             if attempt == 2:
                 raise

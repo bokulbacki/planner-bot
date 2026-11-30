@@ -4,8 +4,8 @@ import json
 import os
 import unittest
 
-from core import (Store, extract_meta, handle_message, history_text, parse_clock, parse_date, plain, recap,
-                  scheduled_messages, to_html)
+from core import (B, TELEGRAM_LIMIT, _B, Store, bold, extract_meta, fit, handle_message, history_text,
+                  parse_clock, parse_date, plain, recap, scheduled_messages, to_html)
 
 MON = dt.date(2026, 11, 30)   # a Monday
 CHAT = 1
@@ -18,7 +18,7 @@ def new_store():
     if not url:
         return Store(":memory:")
     s = Store(url)
-    for t in ("tasks", "shown", "chats", "task_events"):
+    for t in ("tasks", "shown", "chats", "task_events", "seen_updates"):
         s._x(f"DROP TABLE IF EXISTS {t}")
     return Store(url)
 
@@ -144,6 +144,22 @@ class FlowTests(CaseInsensitive, unittest.TestCase):
         self.assertIn("Here's what I understand", self.say("/help@MyPlannerBot"))
         self.assertEqual(self.say("thanks!"), "👍")
 
+    def test_ai_numbers_match_the_list_the_user_saw(self):
+        """After 'all', an anytime task's number differs from the Today view. The AI must be
+        shown the user's numbering, or its "done 3" completes a different task."""
+        self.say("add report today, add trip in 10 days, add read book")
+        self.say("all")                         # 1 Report, 2 Trip, 3 Read book
+        seen = {}
+
+        def fake(text, listing, today, **kw):
+            seen["listing"] = listing
+            n = next(ln.split(".")[0] for ln in listing.splitlines() if "Read book" in ln)
+            return f"done {n}"
+        r = handle_message(self.s, CHAT, "finished that book", MON, llm=fake)
+        self.assertIn("3. Read book", seen["listing"])
+        self.assertIn("✅ read book", r)
+        self.assertEqual(sorted(t["title"] for t in self.s.open_tasks(CHAT)), ["Report", "Trip"])
+
     def test_llm_fallback(self):
         self.say("add call mom, gym")
         fake = lambda text, listing, today, **kw: "done 2\nadd buy milk tomorrow"
@@ -224,6 +240,23 @@ class LayoutTests(CaseInsensitive, unittest.TestCase):
         handle_message(self.s, CHAT, "add verse tomorrow", MON)
         self.assertIn("Nothing due today", plain(handle_message(self.s, CHAT, "list", MON)))
 
+    def test_long_lists_fit_in_one_telegram_message(self):
+        for i in range(400):
+            self.s.add(CHAT, f"Item {i} & more <stuff> 🔴📅", MON)
+        text = handle_message(self.s, CHAT, "list", MON)
+        trimmed = fit(text)
+        self.assertLessEqual(len(plain(trimmed).encode("utf-16-le")) // 2, TELEGRAM_LIMIT)
+        self.assertEqual(trimmed.count(B), trimmed.count(_B))          # no bold left open
+        self.assertIn("list trimmed", trimmed)
+        huge = fit(bold("x" * 9000))                                    # one line too long by itself
+        self.assertLessEqual(len(plain(huge)), TELEGRAM_LIMIT)
+        self.assertEqual(huge.count(B), huge.count(_B))
+        self.assertEqual(fit("short"), "short")
+
+    def test_titles_cannot_carry_formatting_markers(self):
+        self.s.add(CHAT, f"sneaky {B}bold", MON)
+        self.assertEqual(self.s.open_tasks(CHAT)[0]["title"], "Sneaky bold")
+
     def test_html_escapes_titles_and_bolds_headers(self):
         handle_message(self.s, CHAT, "add buy <milk> & eggs today", MON)
         h = to_html(handle_message(self.s, CHAT, "list", MON))
@@ -281,6 +314,37 @@ class SettingsAndScheduleTests(CaseInsensitive, unittest.TestCase):
         handle_message(self.s, 1, "add a", MON)
         # 11:00 Central, 4h after 7:00 -> too late, skip
         self.assertEqual(scheduled_messages(self.s, self.utc(2026, 11, 30, 17, 0)), [])
+
+    def test_users_from_before_settings_get_defaults(self):
+        """Rows created before per-user settings have NULL tz/morning/evening."""
+        self.s._x("INSERT INTO chats(chat_id, subscribed) VALUES(77, 1)")
+        self.s._x("UPDATE chats SET tz=NULL, morning=NULL, evening=NULL WHERE chat_id=77")
+        self.assertIn("Nothing on your list", handle_message(self.s, 77, "list"))   # no crash
+        self.assertEqual(scheduled_messages(self.s, self.utc(2026, 11, 30, 3, 0)), [])
+
+    def test_backfill_on_open(self):
+        import tempfile
+        path = os.path.join(tempfile.mkdtemp(), "t.db")
+        s = Store(path)
+        s._x("INSERT INTO chats(chat_id, subscribed) VALUES(77, 1)")
+        s._x("UPDATE chats SET tz=NULL, morning=NULL, evening=NULL WHERE chat_id=77")
+        s.db.close()
+        s = Store(path, default_tz="eastern")
+        self.addCleanup(s.db.close)
+        c = s.chat(77)
+        self.assertEqual((c["tz"], c["morning"], c["evening"]), ("America/New_York", "07:00", "20:00"))
+
+    def test_bad_timezone_doesnt_stop_other_users(self):
+        handle_message(self.s, 1, "add a today", MON)
+        handle_message(self.s, 2, "add b today", MON)
+        self.s.set_chat(1, tz="Mars/Olympus")            # e.g. a typo in an old TIMEZONE setting
+        sent = scheduled_messages(self.s, self.utc(2026, 11, 30, 13, 0))   # 7:00 Central
+        self.assertEqual(sorted(c for c, _ in sent), [1, 2])               # 1 falls back to the default
+
+    def test_unknown_default_timezone_falls_back_to_utc(self):
+        s = Store(":memory:", default_tz="Narnia/Cair")
+        self.addCleanup(s.db.close)
+        self.assertEqual(s.chat(1)["tz"], "UTC")
 
     def test_clock_parsing(self):
         self.assertEqual(parse_clock("7am"), "07:00")

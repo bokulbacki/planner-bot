@@ -57,6 +57,9 @@ def _schema(pg: bool) -> list[str]:
             detail TEXT,                           -- JSON: what changed (from -> to)
             at TEXT NOT NULL)""",
         "CREATE INDEX IF NOT EXISTS task_events_task ON task_events(task_id)",
+        # Telegram update ids already handled, so a re-delivered webhook isn't applied twice.
+        f"""CREATE TABLE IF NOT EXISTS seen_updates(
+            update_id {big} PRIMARY KEY, at TEXT NOT NULL)""",
     ]
 
 
@@ -74,6 +77,10 @@ class Store:
     def __init__(self, target: str = "tasks.db", default_tz="America/Chicago",
                  default_morning="07:00", default_evening="20:00"):
         self.pg = target.startswith(("postgres://", "postgresql://"))
+        tz = parse_tz(default_tz or "")
+        if not tz:
+            log.warning("Unknown default time zone %r, using UTC", default_tz)
+        self.defaults = {"tz": tz or "UTC", "morning": default_morning, "evening": default_evening}
         if self.pg:
             import psycopg                                   # only needed for Postgres
             from psycopg.rows import dict_row
@@ -93,7 +100,7 @@ class Store:
             # Supabase exposes tables through its public REST API. Row-level security with no
             # policies blocks that API completely; the bot connects as the table owner, so it
             # still has full access.
-            for t in ("tasks", "shown", "chats", "task_events"):
+            for t in ("tasks", "shown", "chats", "task_events", "seen_updates"):
                 self._x(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")
         else:
             for table, cols in (("chats", CHAT_COLUMNS), ("tasks", TASK_COLUMNS)):
@@ -101,7 +108,9 @@ class Store:
                 for col, typ in cols.items():
                     if col not in have:
                         self._x(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
-        self.defaults = {"tz": default_tz, "morning": default_morning, "evening": default_evening}
+        # Users from before per-user settings existed have NULLs here; give them the defaults.
+        for col, value in self.defaults.items():
+            self._x(f"UPDATE chats SET {col}=? WHERE {col} IS NULL", (value,))
 
     # ---- low-level helpers: same SQL for both databases ("?" placeholders)
     def _run(self, sql, params=(), fetch=None):
@@ -261,9 +270,29 @@ class Store:
     def subscriber_rows(self):
         return self._all("SELECT * FROM chats WHERE subscribed=1")
 
+    def zone(self, name: str | None) -> ZoneInfo:
+        """A user's time zone; the default (then UTC) if theirs is missing or unknown."""
+        for cand in (name, self.defaults["tz"], "UTC"):
+            try:
+                return ZoneInfo(cand)
+            except (ZoneInfoNotFoundError, ValueError, TypeError):
+                continue
+        return ZoneInfo("UTC")
+
     def local_today(self, chat, now_utc: dt.datetime | None = None) -> dt.date:
         now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
-        return now_utc.astimezone(ZoneInfo(self.chat(chat)["tz"])).date()
+        return now_utc.astimezone(self.zone(self.chat(chat)["tz"])).date()
+
+    # ---- webhook de-duplication
+    def first_time_update(self, update_id: int) -> bool:
+        """Record a Telegram update id. False if it was already handled (a re-delivery)."""
+        cur = self._x("INSERT INTO seen_updates(update_id, at) VALUES(?,?) ON CONFLICT(update_id) DO NOTHING",
+                      (update_id, dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")))
+        return cur.rowcount == 1
+
+    def prune_updates(self, keep_days: int = 2):
+        cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=keep_days)
+        self._x("DELETE FROM seen_updates WHERE at<?", (cutoff.isoformat(timespec="seconds"),))
 
 
 # =========================================================================
@@ -330,7 +359,8 @@ def parse_date(s: str, today: dt.date) -> dt.date | None:
 def tidy_title(title: str) -> str:
     """Basic clean-up for every title: single spaces, no trailing period, capital first letter.
     (Claude also fixes spelling and grammar when it reads the message.)"""
-    t = re.sub(r"\s+", " ", (title or "").strip()).rstrip(".")
+    t = re.sub(r"[\x02-\x05]", "", title or "")            # our bold/italic markers
+    t = re.sub(r"\s+", " ", t.strip()).rstrip(".")
     if t[:1].islower() and not t[1:2].isupper():          # leave "iPhone", "eBay" alone
         t = t[0].upper() + t[1:]
     return t
@@ -629,6 +659,35 @@ def plain(text: str) -> str:
     return text
 
 
+TELEGRAM_LIMIT = 4096
+
+
+def _tg_len(text: str) -> int:
+    """Telegram counts message length in UTF-16 units, after formatting is applied."""
+    return len(plain(text).encode("utf-16-le")) // 2
+
+
+def fit(text: str, limit: int = TELEGRAM_LIMIT) -> str:
+    """Trim a reply (with bold/italic markers) to fit in one Telegram message."""
+    if _tg_len(text) <= limit:
+        return text
+    note = "\n\n… (list trimmed. Send 'list' for today only.)"
+    budget = limit - _tg_len(note)
+    out, used = [], 0
+    for line in text.split("\n"):                    # whole lines, so no bold is left open
+        need = _tg_len(line) + (1 if out else 0)
+        if used + need > budget:
+            if not out:                                   # one huge line: cut inside it
+                cut = plain(line)
+                while _tg_len(cut) > budget:
+                    cut = cut[:len(cut) - max(1, (_tg_len(cut) - budget) // 2)]
+                out.append(cut)
+            break
+        out.append(line)
+        used += need
+    return "\n".join(out) + note
+
+
 def day_label(d: dt.date, today: dt.date) -> str:
     name = d.strftime("%a, %b %-d")
     if d == today + dt.timedelta(days=1):
@@ -921,25 +980,48 @@ def scheduled_messages(store: Store, now_utc: dt.datetime, grace_hours: float = 
     per day, in their own time zone; if the bot was down, it catches up within grace_hours."""
     out = []
     for c in store.subscriber_rows():
-        local = now_utc.astimezone(ZoneInfo(c["tz"]))
-        today = local.date()
-        for which in ("morning", "evening"):
-            hhmm = c[which]
-            if not hhmm or c[f"last_{which}"] == today.isoformat():
-                continue
-            h, m = map(int, hhmm.split(":"))
-            start = dt.datetime.combine(today, dt.time(h, m), tzinfo=local.tzinfo)
-            if start <= local < start + dt.timedelta(hours=grace_hours) \
-                    and store.claim(c["chat_id"], which, today):
-                text = (bold("☀️ Good morning!") + "\n\n" + agenda(store, c["chat_id"], today)
-                        if which == "morning" else recap(store, c["chat_id"], today))
-                out.append((c["chat_id"], text))
+        try:
+            local = now_utc.astimezone(store.zone(c["tz"]))
+            today = local.date()
+            for which in ("morning", "evening"):
+                hhmm = c[which]
+                if not hhmm or c[f"last_{which}"] == today.isoformat():
+                    continue
+                h, m = map(int, hhmm.split(":"))
+                start = dt.datetime.combine(today, dt.time(h, m), tzinfo=local.tzinfo)
+                if start <= local < start + dt.timedelta(hours=grace_hours) \
+                        and store.claim(c["chat_id"], which, today):
+                    text = (bold("☀️ Good morning!") + "\n\n" + agenda(store, c["chat_id"], today)
+                            if which == "morning" else recap(store, c["chat_id"], today))
+                    out.append((c["chat_id"], text))
+        except Exception:
+            log.exception("Scheduled message failed for chat %s; continuing with the others", c["chat_id"])
     return out
 
 
 # =========================================================================
 # Main entry: one incoming message -> one reply
 # =========================================================================
+
+def numbered_listing(store: Store, chat: int, today: dt.date) -> str:
+    """The open tasks under the numbers the user last saw (the same numbers "done 2" uses),
+    for the AI interpreter. Built from the stored numbering, not a fresh list, so the AI's
+    numbers match even when the user's last view was "all"."""
+    shown = store.shown(chat)
+    lines = []
+    for pos in sorted(shown):
+        t = store.get(chat, shown[pos])
+        if not t or t["status"] in ("done", "deleted"):
+            continue
+        if t["due"]:
+            d = dt.date.fromisoformat(t["due"])
+            rel = "overdue" if d < today else fmt_due(d, today)
+            when = f"due {t['due']}, {rel}"
+        else:
+            when = "anytime"
+        lines.append(f"{pos}. {fmt_task(t, today, show_due=False)} ({when})")
+    return "\n".join(lines) or "(nothing on the list)"
+
 
 def history_text(store: Store, chat: int, today: dt.date, days: int = 180) -> str:
     rows = store.completed_since(chat, today - dt.timedelta(days=days))
@@ -1011,7 +1093,7 @@ def handle_message(store: Store, chat: int, text: str, today: dt.date | None = N
         if pending:
             context += (f"\nEarlier they wrote: {pending[0]}\nYou asked them: {pending[1]}\n"
                         "Their new message below is most likely the answer to your question.")
-        listing = agenda(store, chat, today, remember=False)
+        listing = numbered_listing(store, chat, today)
         rewritten = llm(text, listing, today, context=context)
         if rewritten and rewritten.strip().upper() == "HISTORY":
             log.info("ai: asked for history")

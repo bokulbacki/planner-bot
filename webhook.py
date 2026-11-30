@@ -19,10 +19,8 @@ import re
 import urllib.error
 import urllib.request
 
-from core import (Store, claude_rewriter, handle_button, handle_message, has_list, list_keyboard,
-                  scheduled_messages, to_html, welcome)
-
-TELEGRAM_LIMIT = 4096
+from core import (TELEGRAM_LIMIT, Store, claude_rewriter, fit, handle_button, handle_message,  # noqa: F401
+                  has_list, list_keyboard, scheduled_messages, to_html, welcome)
 
 
 # ---------------------------------------------------------------- secrets
@@ -119,14 +117,6 @@ def telegram(token: str, method: str, payload: dict) -> dict:
         return {"ok": False, "description": str(e)}
 
 
-def fit(text: str) -> str:
-    """Telegram messages max out at 4096 characters."""
-    if len(text) <= TELEGRAM_LIMIT:
-        return text
-    cut = text[:TELEGRAM_LIMIT - 60].rsplit("\n", 1)[0]
-    return cut + "\n\n… (list trimmed. Send 'list' for today only.)"
-
-
 # ---------------------------------------------------------------- handlers
 def keyboard_json(rows) -> dict:
     return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows]}
@@ -136,9 +126,15 @@ def handle_update(store: Store, update: dict, allowed: set[int] | None = None, l
                   token: str = "", send=None) -> dict | None:
     """Turn one Telegram update into a reply. The reply is returned in the webhook
     response itself, so there's no second round trip to Telegram."""
+    # Telegram re-sends an update if it doesn't get an answer in time; apply each one once.
+    uid = update.get("update_id")
+    if isinstance(uid, int) and not store.first_time_update(uid):
+        return None
     if update.get("callback_query"):
         return handle_callback(store, update["callback_query"], allowed, token, send or telegram)
-    msg = update.get("message") or update.get("edited_message")
+    # Edited messages are ignored: re-running an edited "add milk" or "done 2" would add a
+    # duplicate or, once the list has been renumbered, complete the wrong task.
+    msg = update.get("message")
     if not msg or not isinstance(msg.get("text"), str):
         return None
     chat = msg["chat"]["id"]
@@ -178,6 +174,7 @@ def run_tick(store: Store, token: str, now_utc: dt.datetime | None = None, send=
     send = send or telegram
     now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
     sent, failed = 0, 0
+    store.prune_updates()
     for chat, text in scheduled_messages(store, now_utc):
         payload = {"chat_id": chat, "text": to_html(fit(text)), "parse_mode": "HTML"}
         if has_list(text):
@@ -199,7 +196,7 @@ def setup(token: str, base_url: str, secret: str, send=None) -> dict:
     hook = send(token, "setWebhook", {
         "url": f"{base_url}/api/telegram",
         "secret_token": webhook_key(secret),
-        "allowed_updates": ["message", "edited_message", "callback_query"],
+        "allowed_updates": ["message", "callback_query"],
     })
     send(token, "setMyCommands", {"commands": [
         {"command": "list", "description": "Today's tasks"},

@@ -7,16 +7,19 @@ replying in plain English.
 
 Run:  python bot.py      (settings come from environment variables or .env)
 """
+import asyncio
 import datetime as dt
 import logging
 import os
+import threading
+from collections import defaultdict
 from pathlib import Path
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler,
                           filters)
 
-from core import (HELP, Store, claude_rewriter, handle_button, handle_message, has_list, list_keyboard,
+from core import (Store, claude_rewriter, fit, handle_button, handle_message, has_list, list_keyboard,
                   ollama_rewriter, scheduled_messages, to_html, welcome)
 
 
@@ -57,6 +60,32 @@ elif os.getenv("OLLAMA_MODEL"):
 else:
     llm = None
 
+# The database and the AI are called from worker threads, so a slow AI answer for one person
+# doesn't hold up everyone else or the scheduled messages. One lock guards the database;
+# it's released while waiting on the AI. Messages from the same chat still run in order.
+_db_lock = threading.Lock()
+_chat_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+def _unlocked_llm(*args, **kwargs):
+    """The AI interpreter, called without holding the database lock."""
+    _db_lock.release()
+    try:
+        return llm(*args, **kwargs)
+    finally:
+        _db_lock.acquire()
+
+
+async def in_thread(fn, *args, **kwargs):
+    def locked():
+        with _db_lock:
+            return fn(*args, **kwargs)
+    return await asyncio.to_thread(locked)
+
+
+def html(text):
+    return to_html(fit(text))
+
 
 def allowed(update: Update) -> bool:
     uid = update.effective_user.id if update.effective_user else None
@@ -78,37 +107,46 @@ async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     if not allowed(update) or not q.message:
         return await q.answer()
-    text, note, rows = handle_button(store, q.message.chat.id, q.data or "")
+    chat = q.message.chat.id
+    async with _chat_locks[chat]:
+        text, note, rows = await in_thread(handle_button, store, chat, q.data or "")
     try:
-        await q.edit_message_text(to_html(text), parse_mode="HTML", reply_markup=markup(rows))
+        await q.edit_message_text(html(text), parse_mode="HTML", reply_markup=markup(rows))
     except Exception as e:                     # e.g. "message is not modified"
         log.info("Edit skipped: %s", e)
     await q.answer(note or None)
 
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if allowed(update):
-        await update.message.reply_text(to_html(welcome(store, update.effective_chat.id)), parse_mode="HTML")
+    if allowed(update) and update.message:
+        chat = update.effective_chat.id
+        async with _chat_locks[chat]:
+            text = await in_thread(welcome, store, chat)
+        await update.message.reply_text(html(text), parse_mode="HTML")
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update) or not update.message or not update.message.text:
         return
-    reply = handle_message(store, update.effective_chat.id, update.message.text, llm=llm)
-    await update.message.reply_text(to_html(reply), parse_mode="HTML",
-                                    reply_markup=list_markup(update.effective_chat.id, reply))
+    chat = update.effective_chat.id
+    async with _chat_locks[chat]:
+        reply = await in_thread(handle_message, store, chat, update.message.text,
+                                llm=_unlocked_llm if llm else None)
+        keyboard = await in_thread(list_markup, chat, reply)
+    await update.message.reply_text(html(reply), parse_mode="HTML", reply_markup=keyboard)
 
 
 async def tick(ctx: ContextTypes.DEFAULT_TYPE):
     """Runs every minute; sends each user's morning/evening message at their local time."""
-    for chat, text in scheduled_messages(store, dt.datetime.now(dt.timezone.utc)):
+    due = await in_thread(scheduled_messages, store, dt.datetime.now(dt.timezone.utc))
+    for chat, text in due:
         try:
-            await ctx.bot.send_message(chat, to_html(text), parse_mode="HTML",
-                                       reply_markup=list_markup(chat, text))
+            keyboard = await in_thread(list_markup, chat, text)
+            await ctx.bot.send_message(chat, html(text), parse_mode="HTML", reply_markup=keyboard)
         except Exception as e:                    # e.g. user blocked the bot
             log.warning("Could not message %s: %s", chat, e)
             if "blocked" in str(e).lower() or "deactivated" in str(e).lower():
-                store.subscribe(chat, False)
+                await in_thread(store.subscribe, chat, False)
 
 
 async def post_init(app: Application):
@@ -126,7 +164,8 @@ async def post_init(app: Application):
 
 
 def main():
-    app = Application.builder().token(TOKEN).post_init(post_init).build()
+    # Updates from different chats are handled side by side; _chat_locks keeps each chat in order.
+    app = Application.builder().token(TOKEN).post_init(post_init).concurrent_updates(True).build()
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CallbackQueryHandler(on_button))
     # Everything else, including /list, /help, /settings, /stop, goes to the parser.

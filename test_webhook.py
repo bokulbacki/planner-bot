@@ -2,6 +2,7 @@
 The Flask endpoint tests are skipped automatically if Flask isn't installed."""
 import datetime as dt
 import importlib
+import itertools
 import json
 import os
 import unittest
@@ -12,10 +13,11 @@ import webhook
 from core import Store
 
 SECRET = "test-secret-123"
+_ids = itertools.count(1000)      # every Telegram update has its own id
 
 
 def upd(text, chat=42, uid=42):
-    return {"update_id": 1, "message": {"message_id": 1, "chat": {"id": chat, "type": "private"},
+    return {"update_id": next(_ids), "message": {"message_id": 1, "chat": {"id": chat, "type": "private"},
                                          "from": {"id": uid}, "text": text}}
 
 
@@ -67,6 +69,28 @@ class WebhookLogicTests(CaseInsensitive, unittest.TestCase):
             self.assertEqual(webhook.env("TELEGRAM_BOT_TOKEN"), "abc")
         with mock.patch.dict(os.environ, {"database_url": "postgresql://x"}, clear=True):
             self.assertEqual(webhook.database_url(), "postgresql://x")
+
+    def test_edited_messages_are_ignored(self):
+        webhook.handle_update(self.s, upd("add milk"))
+        edit = upd("add milk")
+        edit["edited_message"] = edit.pop("message")
+        self.assertIsNone(webhook.handle_update(self.s, edit))
+        self.assertEqual([t["title"] for t in self.s.open_tasks(42)], ["Milk"])
+
+    def test_redelivered_update_is_applied_once(self):
+        u = upd("add milk")
+        self.assertIsNotNone(webhook.handle_update(self.s, u))
+        self.assertIsNone(webhook.handle_update(self.s, u))          # Telegram retried it
+        self.assertEqual(len(self.s.open_tasks(42)), 1)
+        tap_once = tap("pause")
+        self.assertIsNotNone(webhook.handle_update(self.s, tap_once, token="T", send=lambda *a: {"ok": True}))
+        self.assertIsNone(webhook.handle_update(self.s, tap_once, token="T", send=lambda *a: {"ok": True}))
+
+    def test_old_update_ids_are_pruned(self):
+        webhook.handle_update(self.s, upd("list"))
+        self.s._x("UPDATE seen_updates SET at='2000-01-01T00:00:00+00:00'")
+        webhook.run_tick(self.s, "T", send=lambda *a: {"ok": True})
+        self.assertEqual(self.s._one("SELECT COUNT(*) AS n FROM seen_updates")["n"], 0)
 
     def test_long_reply_is_trimmed(self):
         self.assertLessEqual(len(webhook.fit("x\n" * 5000)), webhook.TELEGRAM_LIMIT)
@@ -280,7 +304,7 @@ class ClaudeInterpreterTests(CaseInsensitive, unittest.TestCase):
 
 
 def tap(data, chat=42, uid=42, message_id=7):
-    return {"update_id": 9, "callback_query": {"id": "cb1", "from": {"id": uid}, "data": data,
+    return {"update_id": next(_ids), "callback_query": {"id": "cb1", "from": {"id": uid}, "data": data,
                                                 "message": {"message_id": message_id, "chat": {"id": chat}}}}
 
 
@@ -369,6 +393,7 @@ class ButtonTests(CaseInsensitive, unittest.TestCase):
         webhook.setup("T", "https://x", SECRET,
                       send=lambda t, m, p: seen.setdefault(m, p) or {"ok": True, "result": {}})
         self.assertIn("callback_query", seen["setWebhook"]["allowed_updates"])
+        self.assertNotIn("edited_message", seen["setWebhook"]["allowed_updates"])
 
 
 try:
@@ -419,6 +444,34 @@ class EndpointTests(CaseInsensitive, unittest.TestCase):
         body = r.get_json()
         self.assertTrue(body["webhook_connected"])
         self.assertTrue(body["cron_url"].startswith("https://planner.vercel.app/api/tick?key="))
+
+    def test_other_errors_are_not_retried(self):
+        """A retry could apply the message twice, so only lost connections are retried."""
+        calls = []
+
+        def fails(*a, **k):
+            calls.append(1)
+            raise RuntimeError("bug")
+        with mock.patch.object(webhook, "handle_update", fails):
+            r = self.c.post("/api/telegram", json=upd("add milk"),
+                            headers={"X-Telegram-Bot-Api-Secret-Token": webhook.webhook_key(SECRET)})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(calls), 1)
+
+    def test_lost_connection_is_retried_once(self):
+        import psycopg
+        calls = []
+
+        def flaky(store, *a, **k):
+            calls.append(1)
+            if len(calls) == 1:
+                raise psycopg.OperationalError("server closed the connection")
+            return None
+        with mock.patch.object(webhook, "handle_update", flaky):
+            r = self.c.post("/api/telegram", json=upd("list"),
+                            headers={"X-Telegram-Bot-Api-Secret-Token": webhook.webhook_key(SECRET)})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(len(calls), 2)
 
     def test_error_still_returns_200(self):
         with mock.patch.object(webhook, "handle_update", side_effect=RuntimeError("db down")):

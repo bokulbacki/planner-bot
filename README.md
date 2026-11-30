@@ -179,4 +179,6 @@ Task titles are tidied as they're saved: Claude fixes spelling, grammar and capi
 
 If the bot was offline at someone's message time, it catches up within 3 hours. After that, it skips to the next day. Each scheduled message is claimed in the database before it's sent, so overlapping runs never send it twice.
 
+Telegram sometimes delivers the same webhook update twice (for example when a reply is slow). Each update id is recorded, so a message is only ever applied once. Edited messages are ignored, since re-running an edited `add` or `done 2` would add a duplicate or change the wrong task.
+
 To switch to SMS later, add a Twilio endpoint next to `/api/telegram`; `core.handle_message()` stays the same.
