@@ -135,15 +135,54 @@ class ClaudeInterpreterTests(unittest.TestCase):
             webhook.handle_update(self.s, upd("done 1"), llm=llm)
         self.assertEqual(calls, [])
 
-    def test_none_and_failures_fall_back_to_rules(self):
+    def test_not_a_task_is_not_saved(self):
         llm = core.claude_rewriter("sk-test")
         with self.claude_says("NONE"):
-            r = webhook.handle_update(self.s, upd("buy stamps"), llm=llm)
-        self.assertIn("➕ buy stamps", r["text"])            # same as without AI
+            r = webhook.handle_update(self.s, upd("haha nice, how's your day"), llm=llm)
+        self.assertIn("didn't catch", r["text"])
+        self.assertEqual(len(self.s.open_tasks(42)), 2)
+
+    def test_failures_fall_back_to_rules(self):
+        llm = core.claude_rewriter("sk-test")
         def boom(req, timeout=None): raise OSError("network down")
         with mock.patch("urllib.request.urlopen", boom):
             r = webhook.handle_update(self.s, upd("call the bank"), llm=llm)
         self.assertIn("➕ call the bank", r["text"])
+
+    def test_every_natural_message_goes_to_claude(self):
+        """The real messages that were saved badly: Claude now reads all of them."""
+        sent = []
+        llm = core.claude_rewriter("sk-test")
+        reply = ("add Memorize the verse 2026-12-01\n"
+                 "add 6:30am workout before group 2026-12-01\n"
+                 "add Workout this afternoon 2026-11-30")
+        msg = "add I need to memorize the verse for tomorrow morning, 6:30 workout before group, workout for this afternoon"
+        with self.claude_says(reply, sent):
+            r = webhook.handle_update(self.s, upd(msg), llm=llm)
+        self.assertEqual(len(sent), 1)
+        tasks = {t["title"]: t["due"] for t in self.s.open_tasks(42)}
+        self.assertEqual(tasks["Memorize the verse"], "2026-12-01")
+        self.assertEqual(tasks["6:30am workout before group"], "2026-12-01")
+        self.assertEqual(tasks["Workout this afternoon"], "2026-11-30")
+        prompt = sent[0][2]["messages"][0]["content"]
+        self.assertIn("Today is ", prompt)
+        self.assertIn("1. fix passenger left window", prompt)
+
+    def test_exact_commands_skip_claude(self):
+        calls = []
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("list", calls):
+            for m in ("list", "done 1", "move 2 to friday", "delete 1, 2", "thanks", "settings"):
+                webhook.handle_update(self.s, upd(m), llm=llm)
+        self.assertEqual(calls, [])
+
+    def test_named_task_goes_to_claude(self):
+        calls = []
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("done 1", calls):
+            r = webhook.handle_update(self.s, upd("done with the window"), llm=llm)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("✅ fix passenger left window", r["text"])
 
     def test_ai_output_still_goes_through_the_rules(self):
         llm = core.claude_rewriter("sk-test")

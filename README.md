@@ -149,13 +149,13 @@ It installs everything and runs the bot as a service that survives reboots. Re-r
 
 ## AI interpreter (optional): Claude
 
-Clear messages (`done 2`, `add gym tomorrow`) are handled instantly by the built-in rules. For loose ones ("knocked out the window thing, donations can wait til saturday"), the bot can ask Claude to translate the message into its own commands (`done 1`, `move 2 to saturday`). Those commands still go through the normal rules, so Claude can only do what you could type yourself. If Claude is slow or unavailable, the bot simply behaves as it does without it.
+With a Claude key set, Claude reads every message except exact commands on list numbers (`done 2`, `move 3 to friday`, `delete 1`, `list`), which the rules handle instantly. Claude turns natural messages ("I need to memorize the verse for tomorrow morning, 6:30 workout before group") into the bot's own commands (`add Memorize the verse 2026-12-01`, ...), cleaning up titles, working out dates and splitting several tasks. Small talk gets "I didn't catch that" instead of becoming a task. Those commands still go through the normal rules, so Claude can only do what you could type yourself. If Claude is slow or unavailable, the bot simply behaves as it does without it.
 
 1. Go to **platform.claude.com**, add a little prepaid credit under **Billing**, and set a low monthly spend limit.
 2. Under **API Keys**, create a key (e.g. `planner-bot`).
 3. Add it as `ANTHROPIC_API_KEY` in Vercel (or Railway / `.env`) and redeploy.
 
-The health page (`/`) shows `"ai_interpreter": "claude"` once it's on. It uses Claude Haiku 5.5 by default (set `CLAUDE_MODEL` to change it). Only messages the rules can't parse are sent, together with your current list, so a typical month costs a few cents.
+The health page (`/`) shows `"ai_interpreter": "claude"` once it's on. It uses Claude Haiku 5.5 by default (set `CLAUDE_MODEL` to change it). Each message Claude reads is sent together with your current list; a typical month costs a few cents. Logs record only whether Claude was used, succeeded or failed, never message text.
 
 ## Development
 

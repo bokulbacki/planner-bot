@@ -14,6 +14,7 @@ from flask import Flask, jsonify, request
 import webhook
 
 app = Flask(__name__)
+logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("planner")
 _store = None
 
