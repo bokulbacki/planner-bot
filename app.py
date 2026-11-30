@@ -55,10 +55,15 @@ def telegram_webhook():
         return jsonify({"ok": False}), 401
     update = request.get_json(silent=True) or {}
     try:
-        reply = with_store(lambda s: webhook.handle_update(s, update, webhook.allowed_ids(), webhook.make_llm()))
+        reply = with_store(lambda s: webhook.handle_update(s, update, webhook.allowed_ids(), webhook.make_llm(),
+                                                        env("TELEGRAM_BOT_TOKEN")))
     except Exception:
         log.exception("Failed to handle update")
         # Answer 200 so Telegram doesn't keep re-sending the same message.
+        if update.get("callback_query"):
+            return jsonify({"method": "answerCallbackQuery",
+                            "callback_query_id": update["callback_query"].get("id"),
+                            "text": "Something went wrong. Try again in a minute."}), 200
         chat = ((update.get("message") or {}).get("chat") or {}).get("id")
         reply = chat and {"method": "sendMessage", "chat_id": chat,
                           "text": "⚠️ Something went wrong on my side. Please try again in a minute."}

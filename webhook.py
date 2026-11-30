@@ -19,7 +19,8 @@ import re
 import urllib.error
 import urllib.request
 
-from core import Store, claude_rewriter, handle_message, scheduled_messages, to_html, welcome
+from core import (Store, claude_rewriter, handle_button, handle_message, has_list, list_keyboard,
+                  scheduled_messages, to_html, welcome)
 
 TELEGRAM_LIMIT = 4096
 
@@ -127,9 +128,16 @@ def fit(text: str) -> str:
 
 
 # ---------------------------------------------------------------- handlers
-def handle_update(store: Store, update: dict, allowed: set[int] | None = None, llm=None) -> dict | None:
+def keyboard_json(rows) -> dict:
+    return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows]}
+
+
+def handle_update(store: Store, update: dict, allowed: set[int] | None = None, llm=None,
+                  token: str = "", send=None) -> dict | None:
     """Turn one Telegram update into a reply. The reply is returned in the webhook
     response itself, so there's no second round trip to Telegram."""
+    if update.get("callback_query"):
+        return handle_callback(store, update["callback_query"], allowed, token, send or telegram)
     msg = update.get("message") or update.get("edited_message")
     if not msg or not isinstance(msg.get("text"), str):
         return None
@@ -142,7 +150,27 @@ def handle_update(store: Store, update: dict, allowed: set[int] | None = None, l
         reply = welcome(store, chat)
     else:
         reply = handle_message(store, chat, text, llm=llm)
-    return {"method": "sendMessage", "chat_id": chat, "text": to_html(fit(reply)), "parse_mode": "HTML"}
+    out = {"method": "sendMessage", "chat_id": chat, "text": to_html(fit(reply)), "parse_mode": "HTML"}
+    if has_list(reply):
+        out["reply_markup"] = keyboard_json(list_keyboard(store, chat))
+    return out
+
+
+def handle_callback(store: Store, cq: dict, allowed, token: str, send) -> dict | None:
+    """A tapped button: update the message in place and show a short pop-up note."""
+    uid = (cq.get("from") or {}).get("id")
+    message = cq.get("message") or {}
+    chat = (message.get("chat") or {}).get("id")
+    answer = {"method": "answerCallbackQuery", "callback_query_id": cq.get("id")}
+    if chat is None or (allowed and uid not in allowed):
+        return answer
+    text, note, rows = handle_button(store, chat, str(cq.get("data", "")))
+    send(token, "editMessageText", {
+        "chat_id": chat, "message_id": message.get("message_id"),
+        "text": to_html(fit(text)), "parse_mode": "HTML", "reply_markup": keyboard_json(rows)})
+    if note:
+        answer["text"] = note[:200]
+    return answer
 
 
 def run_tick(store: Store, token: str, now_utc: dt.datetime | None = None, send=None) -> dict:
@@ -151,7 +179,10 @@ def run_tick(store: Store, token: str, now_utc: dt.datetime | None = None, send=
     now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
     sent, failed = 0, 0
     for chat, text in scheduled_messages(store, now_utc):
-        res = send(token, "sendMessage", {"chat_id": chat, "text": to_html(fit(text)), "parse_mode": "HTML"})
+        payload = {"chat_id": chat, "text": to_html(fit(text)), "parse_mode": "HTML"}
+        if has_list(text):
+            payload["reply_markup"] = keyboard_json(list_keyboard(store, chat))
+        res = send(token, "sendMessage", payload)
         if res.get("ok"):
             sent += 1
         else:
@@ -168,7 +199,7 @@ def setup(token: str, base_url: str, secret: str, send=None) -> dict:
     hook = send(token, "setWebhook", {
         "url": f"{base_url}/api/telegram",
         "secret_token": webhook_key(secret),
-        "allowed_updates": ["message", "edited_message"],
+        "allowed_updates": ["message", "edited_message", "callback_query"],
     })
     send(token, "setMyCommands", {"commands": [
         {"command": "list", "description": "Today's tasks"},

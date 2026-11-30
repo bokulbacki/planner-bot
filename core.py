@@ -618,6 +618,72 @@ def agenda(store: Store, chat: int, today: dt.date, include_upcoming=False, reme
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- tap buttons
+# A keyboard is a list of rows; each button is (label, data). Telegram sends the data
+# back when the button is tapped (at most 64 bytes).
+
+def _short(title: str, n: int = 22) -> str:
+    return title if len(title) <= n else title[:n - 1].rstrip() + "…"
+
+
+def list_keyboard(store: Store, chat: int, view: str = "list", max_tasks: int = 10):
+    """✅ buttons for the tasks on the list just shown, then Show all / Settings."""
+    shown = store.shown(chat)
+    buttons = []
+    for pos in sorted(shown)[:max_tasks]:
+        t = store.get(chat, shown[pos])
+        if t and t["status"] != "done":
+            buttons.append((f"✅ {pos}. {_short(t['title'])}", f"done:{t['id']}:{view}"))
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    toggle = ("📅 Today view", "list") if view == "all" else ("📋 Show all", "all")
+    rows.append([toggle, ("⚙️ Settings", "settings")])
+    return rows
+
+
+def settings_keyboard(store: Store, chat: int):
+    on = bool(store.chat(chat)["subscribed"])
+    pause = ("⏸ Pause daily messages", "pause") if on else ("▶️ Resume daily messages", "resume")
+    return [[pause], [("⬅️ Back to list", "list")]]
+
+
+def handle_button(store: Store, chat: int, data: str, today: dt.date | None = None):
+    """A tapped button -> (new message text, short pop-up note, keyboard)."""
+    store.ensure_chat(chat)
+    today = today or store.local_today(chat)
+    kind, _, rest = data.partition(":")
+    if kind == "done":
+        tid, _, view = rest.partition(":")
+        view = view if view in ("list", "all") else "list"
+        t = store.get(chat, int(tid)) if tid.isdigit() else None
+        if not t:
+            note = "That task is gone."
+        elif t["status"] == "done":
+            note = "Already done."
+        else:
+            store.update(chat, t["id"], status="done", done_at=today)
+            note = f"✅ {_short(t['title'], 60)}"
+        text = agenda(store, chat, today, include_upcoming=(view == "all"))
+        return text, note, list_keyboard(store, chat, view)
+    if kind == "all":
+        return (agenda(store, chat, today, include_upcoming=True), "",
+                list_keyboard(store, chat, "all"))
+    if kind in ("settings", "pause", "resume"):
+        note = ""
+        if kind == "pause":
+            store.subscribe(chat, False)
+            note = "Daily messages paused"
+        elif kind == "resume":
+            store.subscribe(chat, True)
+            note = "Daily messages back on"
+        return settings_text(store, chat), note, settings_keyboard(store, chat)
+    return agenda(store, chat, today), "", list_keyboard(store, chat)        # "list" and anything else
+
+
+def has_list(text: str) -> bool:
+    """Whether a reply shows the to-do list (so it should get buttons)."""
+    return "📅 Today ·" in text or "Nothing on your list" in text
+
+
 def recap(store: Store, chat: int, today: dt.date) -> str:
     done = store.done_on(chat, today)
     lines = [bold(f"🌙 Evening check-in: {len(done)} done today")]

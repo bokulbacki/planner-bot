@@ -12,10 +12,12 @@ import logging
 import os
 from pathlib import Path
 
-from telegram import BotCommand, Update
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler,
+                          filters)
 
-from core import HELP, Store, claude_rewriter, handle_message, ollama_rewriter, scheduled_messages, to_html, welcome
+from core import (HELP, Store, claude_rewriter, handle_button, handle_message, has_list, list_keyboard,
+                  ollama_rewriter, scheduled_messages, to_html, welcome)
 
 
 def load_env(path=".env"):
@@ -64,6 +66,26 @@ def allowed(update: Update) -> bool:
     return True
 
 
+def markup(rows):
+    return InlineKeyboardMarkup([[InlineKeyboardButton(t, callback_data=d) for t, d in row] for row in rows])
+
+
+def list_markup(chat, text):
+    return markup(list_keyboard(store, chat)) if has_list(text) else None
+
+
+async def on_button(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    if not allowed(update) or not q.message:
+        return await q.answer()
+    text, note, rows = handle_button(store, q.message.chat.id, q.data or "")
+    try:
+        await q.edit_message_text(to_html(text), parse_mode="HTML", reply_markup=markup(rows))
+    except Exception as e:                     # e.g. "message is not modified"
+        log.info("Edit skipped: %s", e)
+    await q.answer(note or None)
+
+
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if allowed(update):
         await update.message.reply_text(to_html(welcome(store, update.effective_chat.id)), parse_mode="HTML")
@@ -73,14 +95,16 @@ async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update) or not update.message or not update.message.text:
         return
     reply = handle_message(store, update.effective_chat.id, update.message.text, llm=llm)
-    await update.message.reply_text(to_html(reply), parse_mode="HTML")
+    await update.message.reply_text(to_html(reply), parse_mode="HTML",
+                                    reply_markup=list_markup(update.effective_chat.id, reply))
 
 
 async def tick(ctx: ContextTypes.DEFAULT_TYPE):
     """Runs every minute; sends each user's morning/evening message at their local time."""
     for chat, text in scheduled_messages(store, dt.datetime.now(dt.timezone.utc)):
         try:
-            await ctx.bot.send_message(chat, to_html(text), parse_mode="HTML")
+            await ctx.bot.send_message(chat, to_html(text), parse_mode="HTML",
+                                       reply_markup=list_markup(chat, text))
         except Exception as e:                    # e.g. user blocked the bot
             log.warning("Could not message %s: %s", chat, e)
             if "blocked" in str(e).lower() or "deactivated" in str(e).lower():
@@ -104,6 +128,7 @@ async def post_init(app: Application):
 def main():
     app = Application.builder().token(TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", cmd_start))
+    app.add_handler(CallbackQueryHandler(on_button))
     # Everything else, including /list, /help, /settings, /stop, goes to the parser.
     app.add_handler(MessageHandler(filters.TEXT, on_text))
     app.job_queue.run_repeating(tick, interval=60, first=5, name="tick")
