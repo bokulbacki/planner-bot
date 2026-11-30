@@ -87,14 +87,23 @@ ollama pull llama3.2
 ```
 Set `OLLAMA_MODEL=llama3.2` in `.env`. The bot asks the model only when the built-in rules can't understand a message, and it still checks the model's output against its own parser before changing anything.
 
-## Keeping it running 24/7 (free options)
+## Hosting it free in the cloud (24/7)
 
-The bot has to be running to send the morning message:
+The bot has to stay running to send scheduled messages, so avoid hosts that put free apps to sleep. A free always-on VM works well:
 
-- **A computer that stays on, or a Raspberry Pi**: simplest. Use the systemd service below on Linux, or Task Scheduler on Windows.
-- **A free-tier cloud VM** (e.g. Oracle Cloud's Always Free tier): same systemd setup. Avoid hosts that put free apps to sleep, since a sleeping bot misses its scheduled messages.
+1. Create a Google Cloud account (a card is required to verify identity) and go to **Compute Engine → VM instances → Create instance**.
+2. Choose region **us-central1**, **us-east1** or **us-west1**, machine type **e2-micro**, and a **Debian** boot disk with the **standard persistent disk** type. That combination is covered by Google's Always Free tier. Also set a budget alert under Billing as a safety net.
+3. Click **SSH** next to the new VM and paste:
+   ```bash
+   curl -fsSL https://raw.githubusercontent.com/bokulbacki/planner-bot/main/deploy/setup.sh | bash
+   ```
+   It asks for your bot token and times, installs everything, and starts the bot as a service that survives reboots. Re-run the same command anytime to pull updates.
 
-`/etc/systemd/system/planner-bot.service`:
+The same script works on an Oracle Cloud Always Free VM (Ubuntu) or a Raspberry Pi.
+
+### Manual service setup
+
+If you'd rather set it up by hand on Linux, create `/etc/systemd/system/planner-bot.service`:
 ```ini
 [Unit]
 Description=Telegram planner bot
