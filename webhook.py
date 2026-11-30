@@ -45,6 +45,15 @@ def check(given: str | None, expected: str) -> bool:
 
 
 # ---------------------------------------------------------------- config
+def env(name: str, default: str = "") -> str:
+    """Read a setting, ignoring capitalization ("Telegram_Bot_Token" works too)."""
+    if os.environ.get(name):
+        return os.environ[name].strip()
+    for k, v in os.environ.items():
+        if k.upper() == name.upper() and v:
+            return v.strip()
+    return default
+
 # Query options some tools add to Postgres URLs that the database driver doesn't understand.
 _NON_LIBPQ = {"supa", "pgbouncer", "connection_limit", "pool_timeout", "schema"}
 
