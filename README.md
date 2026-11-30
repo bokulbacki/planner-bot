@@ -129,7 +129,7 @@ Dates: `today`, `tonight`, `tomorrow`, `mon`–`sun`, `next fri`, `in 3 days`, `
 Chain commands with commas or "and": `done 1 and 3, push 2 to thu, add gym`.
 Numbers always refer to the last list the bot showed you, and every change re-sends the updated list.
 
-**Tap buttons:** every list comes with ✅ buttons to finish tasks, **📋 Show all** (and back to the Today view), and **⚙️ Settings** with a pause/resume button. Tapping updates the same message in place.
+**Tap buttons:** every list comes with three buttons: **✅ Complete a task ▾** opens a ✅ button for each task (and **▴ Hide** folds them away), **📋 Show all** switches to everything (and back to the Today view), and **⚙️ Settings** has a pause/resume button. Tapping updates the same message in place.
 
 ---
 

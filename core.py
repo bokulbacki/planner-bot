@@ -697,17 +697,25 @@ def _short(title: str, n: int = 22) -> str:
     return title if len(title) <= n else title[:n - 1].rstrip() + "…"
 
 
-def list_keyboard(store: Store, chat: int, view: str = "list", max_tasks: int = 10):
-    """✅ buttons for the tasks on the list just shown, then Show all / Settings."""
+def list_keyboard(store: Store, chat: int, view: str = "list", expanded: bool = False,
+                  max_tasks: int = 10):
+    """Collapsed: one 'Complete a task' button that opens the task buttons, plus Show all /
+    Settings. Expanded: a ✅ button per task on the list just shown, and a Hide button."""
+    toggle = ("📅 Today view", "list") if view == "all" else ("📋 Show all", "all")
+    bottom = [toggle, ("⚙️ Settings", "settings")]
     shown = store.shown(chat)
+    if not expanded:
+        if not shown:
+            return [bottom]
+        return [[("✅ Complete a task ▾", f"pick:{view}")], bottom]
     buttons = []
     for pos in sorted(shown)[:max_tasks]:
         t = store.get(chat, shown[pos])
-        if t and t["status"] != "done":
+        if t and t["status"] not in ("done", "deleted"):
             buttons.append((f"✅ {pos}. {_short(t['title'])}", f"done:{t['id']}:{view}"))
     rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
-    toggle = ("📅 Today view", "list") if view == "all" else ("📋 Show all", "all")
-    rows.append([toggle, ("⚙️ Settings", "settings")])
+    rows.append([("▴ Hide", f"hide:{view}")])
+    rows.append(bottom)
     return rows
 
 
@@ -734,7 +742,12 @@ def handle_button(store: Store, chat: int, data: str, today: dt.date | None = No
             store.update(chat, t["id"], status="done", done_at=today)
             note = f"✅ {_short(t['title'], 60)}"
         text = agenda(store, chat, today, include_upcoming=(view == "all"))
-        return text, note, list_keyboard(store, chat, view)
+        still_open = bool(store.open_tasks(chat))
+        return text, note, list_keyboard(store, chat, view, expanded=still_open)
+    if kind in ("pick", "hide"):
+        view = rest if rest in ("list", "all") else "list"
+        return (agenda(store, chat, today, include_upcoming=(view == "all")), "",
+                list_keyboard(store, chat, view, expanded=(kind == "pick")))
     if kind == "all":
         return (agenda(store, chat, today, include_upcoming=True), "",
                 list_keyboard(store, chat, "all"))

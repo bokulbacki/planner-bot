@@ -294,24 +294,38 @@ class ButtonTests(CaseInsensitive, unittest.TestCase):
     def buttons(self, reply):
         return [b for row in reply["reply_markup"]["inline_keyboard"] for b in row]
 
-    def test_list_replies_carry_buttons(self):
+    def test_list_replies_carry_collapsed_buttons(self):
         r = webhook.handle_update(self.s, upd("add report today, add verse tomorrow"))
         labels = [b["text"] for b in self.buttons(r)]
-        self.assertEqual(labels, ["✅ 1. Report", "✅ 2. Verse", "📋 Show all", "⚙️ Settings"])
+        self.assertEqual(labels, ["✅ Complete a task ▾", "📋 Show all", "⚙️ Settings"])
         self.assertNotIn("reply_markup", webhook.handle_update(self.s, upd("help")))
 
-    def test_tap_done_updates_message_in_place(self):
-        r = webhook.handle_update(self.s, upd("add report today, add verse tomorrow"))
-        done_data = self.buttons(r)[0]["callback_data"]
-        ans = webhook.handle_update(self.s, tap(done_data), token="T", send=self.send)
+    def test_dropdown_opens_completes_and_hides(self):
+        webhook.handle_update(self.s, upd("add report today, add verse tomorrow"))
+        webhook.handle_update(self.s, tap("pick:list"), token="T", send=self.send)
+        opened = [b for row in self.sent[-1][1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual([b["text"] for b in opened],
+                         ["✅ 1. Report", "✅ 2. Verse", "▴ Hide", "📋 Show all", "⚙️ Settings"])
+        ans = webhook.handle_update(self.s, tap(opened[0]["callback_data"]), token="T", send=self.send)
         self.assertEqual(ans, {"method": "answerCallbackQuery", "callback_query_id": "cb1", "text": "✅ Report"})
         method, payload = self.sent[-1]
         self.assertEqual(method, "editMessageText")
         self.assertEqual(payload["message_id"], 7)
-        self.assertNotIn("report", payload["text"].split("Upcoming")[0].split("\n", 1)[1])
-        self.assertEqual([b["text"] for b in payload["reply_markup"]["inline_keyboard"][0]], ["✅ 1. Verse"])
-        ans = webhook.handle_update(self.s, tap(done_data), token="T", send=self.send)
+        still = [b["text"] for row in payload["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(still[0], "✅ 1. Verse")                    # stays open for more
+        ans = webhook.handle_update(self.s, tap(opened[0]["callback_data"]), token="T", send=self.send)
         self.assertEqual(ans["text"], "Already done.")
+        webhook.handle_update(self.s, tap("hide:list"), token="T", send=self.send)
+        closed = [b["text"] for row in self.sent[-1][1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(closed, ["✅ Complete a task ▾", "📋 Show all", "⚙️ Settings"])
+
+    def test_last_task_done_collapses(self):
+        webhook.handle_update(self.s, upd("add report today"))
+        webhook.handle_update(self.s, tap("pick:list"), token="T", send=self.send)
+        data = self.sent[-1][1]["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        webhook.handle_update(self.s, tap(data), token="T", send=self.send)
+        labels = [b["text"] for row in self.sent[-1][1]["reply_markup"]["inline_keyboard"] for b in row]
+        self.assertEqual(labels, ["📋 Show all", "⚙️ Settings"])
 
     def test_show_all_and_back(self):
         webhook.handle_update(self.s, upd("add trip 12/31"))
