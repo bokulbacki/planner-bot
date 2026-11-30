@@ -1,0 +1,151 @@
+"""
+webhook.py - "serverless" mode, used by the Vercel deployment (api/index.py).
+
+Instead of a program that runs all the time:
+  * Telegram calls /api/telegram whenever someone messages the bot (a webhook)
+  * cron-job.org calls /api/tick every minute to send morning/evening messages
+  * You open /api/setup once to connect everything
+
+Standard library only, so it can be tested without Telegram, Flask or Vercel.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import hmac
+import json
+import os
+import re
+import urllib.error
+import urllib.request
+
+from core import Store, handle_message, scheduled_messages, welcome
+
+TELEGRAM_LIMIT = 4096
+
+
+# ---------------------------------------------------------------- secrets
+# You set ONE secret (APP_SECRET). Separate keys are derived from it, so the
+# cron URL you paste into cron-job.org never reveals the webhook key or the secret.
+
+def derive(secret: str, purpose: str, n: int = 40) -> str:
+    return hmac.new(secret.encode(), purpose.encode(), hashlib.sha256).hexdigest()[:n]
+
+
+def webhook_key(secret: str) -> str:
+    return derive(secret, "telegram-webhook", 48)
+
+
+def cron_key(secret: str) -> str:
+    return derive(secret, "cron", 32)
+
+
+def check(given: str | None, expected: str) -> bool:
+    return bool(expected) and bool(given) and hmac.compare_digest(given, expected)
+
+
+# ---------------------------------------------------------------- config
+def make_store() -> Store:
+    url = os.environ.get("DATABASE_URL")
+    if not url:
+        raise RuntimeError("DATABASE_URL is not set (use Supabase's Transaction pooler connection string)")
+    return Store(url,
+                 default_tz=os.getenv("TIMEZONE", "America/Chicago"),
+                 default_morning=os.getenv("MORNING_TIME", "07:00"),
+                 default_evening=os.getenv("EVENING_TIME", "20:00"))
+
+
+def allowed_ids() -> set[int]:
+    return {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
+
+
+# ---------------------------------------------------------------- Telegram API
+def telegram(token: str, method: str, payload: dict) -> dict:
+    req = urllib.request.Request(
+        f"https://api.telegram.org/bot{token}/{method}",
+        json.dumps(payload).encode(), {"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read())
+        except Exception:
+            return {"ok": False, "error_code": e.code, "description": str(e)}
+    except Exception as e:
+        return {"ok": False, "description": str(e)}
+
+
+def fit(text: str) -> str:
+    """Telegram messages max out at 4096 characters."""
+    if len(text) <= TELEGRAM_LIMIT:
+        return text
+    cut = text[:TELEGRAM_LIMIT - 60].rsplit("\n", 1)[0]
+    return cut + "\n\n… (list trimmed. Send 'list' for today only.)"
+
+
+# ---------------------------------------------------------------- handlers
+def handle_update(store: Store, update: dict, allowed: set[int] | None = None) -> dict | None:
+    """Turn one Telegram update into a reply. The reply is returned in the webhook
+    response itself, so there's no second round trip to Telegram."""
+    msg = update.get("message") or update.get("edited_message")
+    if not msg or not isinstance(msg.get("text"), str):
+        return None
+    chat = msg["chat"]["id"]
+    uid = (msg.get("from") or {}).get("id")
+    if allowed and uid not in allowed:
+        return None
+    text = msg["text"]
+    if re.match(r"^/start(@\w+)?(\s|$)", text.strip()):
+        reply = welcome(store, chat)
+    else:
+        reply = handle_message(store, chat, text)
+    return {"method": "sendMessage", "chat_id": chat, "text": fit(reply)}
+
+
+def run_tick(store: Store, token: str, now_utc: dt.datetime | None = None, send=None) -> dict:
+    """Send any morning/evening messages that are due right now."""
+    send = send or telegram
+    now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
+    sent, failed = 0, 0
+    for chat, text in scheduled_messages(store, now_utc):
+        res = send(token, "sendMessage", {"chat_id": chat, "text": fit(text)})
+        if res.get("ok"):
+            sent += 1
+        else:
+            failed += 1
+            if res.get("error_code") == 403:          # user blocked the bot or deleted their account
+                store.subscribe(chat, False)
+    return {"ok": True, "sent": sent, "failed": failed, "at": now_utc.isoformat(timespec="seconds")}
+
+
+def setup(token: str, base_url: str, secret: str, send=None) -> dict:
+    """Point Telegram at this deployment and set the bot's menu and description."""
+    send = send or telegram
+    base_url = base_url.rstrip("/")
+    hook = send(token, "setWebhook", {
+        "url": f"{base_url}/api/telegram",
+        "secret_token": webhook_key(secret),
+        "allowed_updates": ["message", "edited_message"],
+    })
+    send(token, "setMyCommands", {"commands": [
+        {"command": "list", "description": "Today's tasks"},
+        {"command": "all", "description": "All tasks including upcoming"},
+        {"command": "recap", "description": "What I finished today"},
+        {"command": "settings", "description": "Time zone and message times"},
+        {"command": "help", "description": "How to use the bot"},
+        {"command": "stop", "description": "Pause daily messages"},
+    ]})
+    send(token, "setMyDescription", {"description":
+        "Your personal to-do list. I text you every morning, and you reply in plain English: "
+        "'add call mom tomorrow', 'done 2', 'move 3 to friday'."})
+    me = send(token, "getMe", {})
+    username = (me.get("result") or {}).get("username")
+    return {
+        "webhook_connected": bool(hook.get("ok")),
+        "webhook_error": None if hook.get("ok") else hook.get("description"),
+        "bot_link": f"https://t.me/{username}" if username else None,
+        "cron_url": f"{base_url}/api/tick?key={cron_key(secret)}",
+        "next_step": "Create a cron-job.org job that opens cron_url every minute, "
+                     "then open bot_link in Telegram and press Start.",
+    }

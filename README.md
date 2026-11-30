@@ -27,13 +27,21 @@ Bot:  ✅ call dentist
 
 ---
 
-## Owner setup (one time, about 10 minutes)
+## Owner setup (one time)
 
-### 1. Create the bot in Telegram
-Message **@BotFather** → `/newbot` → choose a name and a username (e.g. `MyPlannerBot`).
+First, **create the bot in Telegram:** message **@BotFather** → `/newbot` → choose a name and a username (e.g. `MyPlannerBot`).
 It gives you a **token**. Keep it private. Your users' link is `https://t.me/<username>`.
 
-### 2. Deploy on Railway
+Then pick where it runs:
+
+| | **Option A: Railway** | **Option B: Vercel + Supabase** |
+|---|---|---|
+| Cost | About $5/month | Free |
+| Accounts | 1 | 3 (Vercel, Supabase, cron-job.org) |
+| Setup | About 10 min | About 20 min |
+| How it works | One program running 24/7 | Telegram calls Vercel per message; cron-job.org calls it every minute for scheduled messages |
+
+### Option A: Deploy on Railway
 Railway runs the bot 24/7 and keeps the database. You never manage a server, and every push to GitHub redeploys automatically. It costs about $5/month on the Hobby plan, which includes $5 of usage. A new account also comes with a free trial credit.
 
 1. Sign in at **railway.com** with GitHub.
@@ -53,6 +61,47 @@ That's it. Share `https://t.me/<username>` with anyone you want to use it.
 | `ALLOWED_USER_IDS` | *(blank = open to anyone)* | Comma-separated Telegram user ids to make the bot private |
 
 > Run only one copy of the bot per token. If it's running on Railway, don't also run `python bot.py` on your laptop, or Telegram will reject one of them.
+
+### Option B: Vercel + Supabase (free)
+
+**1. Database: Supabase**
+1. Sign up at **supabase.com** → **New project**. Pick a region near you and set a database password (save it).
+2. When the project is ready, click **Connect** → copy the **Transaction pooler** connection string. It ends in `:6543/postgres`.
+3. Replace `[YOUR-PASSWORD]` in it with your database password. This is your `DATABASE_URL`.
+
+The bot creates its own tables on first run, so there's nothing else to set up in Supabase.
+
+**2. A secret:** make up a long random string, 32+ letters and numbers (a password manager's generator is perfect). This is your `APP_SECRET`. It protects the bot's private web addresses.
+
+**3. App: Vercel**
+1. Sign in at **vercel.com** with GitHub → **Add New → Project** → import `planner-bot`.
+2. Before deploying, open **Environment Variables** and add:
+   - `TELEGRAM_BOT_TOKEN`: from BotFather
+   - `DATABASE_URL`: from Supabase
+   - `APP_SECRET`: your secret
+   - optional: `TIMEZONE`, `MORNING_TIME`, `EVENING_TIME`, `ALLOWED_USER_IDS` (same as the Railway table above)
+3. Click **Deploy**. When it's done, note your address, e.g. `https://planner-bot-xyz.vercel.app`.
+
+**4. Connect Telegram:** in your browser, open
+```
+https://<your-address>.vercel.app/api/setup?key=<your APP_SECRET>
+```
+You should see `"webhook_connected": true`, your `bot_link`, and a `cron_url`.
+
+**5. Morning and evening messages: cron-job.org**
+1. Sign up at **cron-job.org** (free) → **Create cronjob**.
+2. URL: paste the `cron_url` from step 4.
+3. Schedule: **every 1 minute** → **Create**.
+
+**6. Done:** open your `bot_link` in Telegram and press **Start**.
+
+**Troubleshooting**
+- Open `https://<your-address>.vercel.app/`. `"configured": true` means all three variables are set.
+- Bot doesn't reply: re-open the setup URL from step 4 and check `webhook_error`.
+- No morning message: check the job's history in cron-job.org. It should show status 200 every minute.
+- After changing variables in Vercel, **redeploy** (Deployments → ⋯ → Redeploy).
+
+> Switching between options: stop one before starting the other. Running `bot.py` (Railway) automatically disconnects the Vercel webhook. To go back to Vercel, stop Railway and re-open the setup URL. Railway can also use Supabase: set `DATABASE_URL` there too, and both options share the same tasks.
 
 ---
 
@@ -100,10 +149,11 @@ It installs everything and runs the bot as a service that survives reboots. Re-r
 
 ## Development
 
-- `core.py`: storage, plain-English parser, per-user settings and scheduling (standard library only)
-- `bot.py`: Telegram connection; checks every minute whether anyone's morning or evening message is due
-- `test_core.py`: run with `python -m unittest test_core.py` (GitHub Actions runs it on every push)
+- `core.py`: storage (SQLite file or Postgres URL), plain-English parser, per-user settings and scheduling
+- `bot.py`: always-on mode (Railway, your computer); polls Telegram and checks the schedule every minute
+- `webhook.py` + `api/index.py`: serverless mode (Vercel); same logic, triggered by Telegram and cron-job.org
+- Tests: `python -m unittest test_core.py test_webhook.py`. GitHub Actions runs them on every push, against both SQLite and a real Postgres database.
 
-If the bot was offline at someone's message time, it catches up within 3 hours. After that, it skips to the next day.
+If the bot was offline at someone's message time, it catches up within 3 hours. After that, it skips to the next day. Each scheduled message is claimed in the database before it's sent, so overlapping runs never send it twice.
 
-To switch to SMS later, replace `bot.py` with a Twilio webhook; `core.handle_message()` stays the same.
+To switch to SMS later, add a Twilio endpoint next to `/api/telegram`; `core.handle_message()` stays the same.

@@ -2,7 +2,9 @@
 core.py - task storage, plain-English command parsing and message formatting
 for the Telegram planner bot.
 
-Standard library only, so it can be tested without Telegram (see test_core.py).
+Storage works with either a local SQLite file (Railway, your own computer) or a
+Postgres database such as Supabase (Vercel) - pass a file path or a postgres:// URL.
+Everything else is standard library only, so it can be tested without Telegram.
 """
 from __future__ import annotations
 
@@ -19,123 +21,162 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 # Storage
 # =========================================================================
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS tasks(
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    chat_id    INTEGER NOT NULL,
-    title      TEXT    NOT NULL,
-    due        TEXT,                          -- ISO date, NULL = anytime
-    status     TEXT    NOT NULL DEFAULT 'todo',  -- todo | doing | done
-    priority   INTEGER NOT NULL DEFAULT 1,       -- 0 low, 1 normal, 2 high
-    created_at TEXT    NOT NULL,
-    done_at    TEXT
-);
--- The numbers the user last saw, so "done 2" means the 2nd item on screen.
-CREATE TABLE IF NOT EXISTS shown(
-    chat_id INTEGER, pos INTEGER, task_id INTEGER,
-    PRIMARY KEY(chat_id, pos)
-);
-CREATE TABLE IF NOT EXISTS chats(
-    chat_id INTEGER PRIMARY KEY, subscribed INTEGER NOT NULL DEFAULT 1
-);
-"""
+def _schema(pg: bool) -> list[str]:
+    big = "BIGINT" if pg else "INTEGER"          # Telegram chat ids can exceed 32 bits
+    pk = "BIGSERIAL PRIMARY KEY" if pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    return [
+        f"""CREATE TABLE IF NOT EXISTS tasks(
+            id {pk},
+            chat_id {big} NOT NULL,
+            title TEXT NOT NULL,
+            due TEXT,                              -- ISO date, NULL = anytime
+            status TEXT NOT NULL DEFAULT 'todo',   -- todo | doing | done
+            priority INTEGER NOT NULL DEFAULT 1,   -- 0 low, 1 normal, 2 high
+            created_at TEXT NOT NULL,
+            done_at TEXT)""",
+        # The numbers the user last saw, so "done 2" means the 2nd item on screen.
+        f"""CREATE TABLE IF NOT EXISTS shown(
+            chat_id {big}, pos INTEGER, task_id {big}, PRIMARY KEY(chat_id, pos))""",
+        f"""CREATE TABLE IF NOT EXISTS chats(
+            chat_id {big} PRIMARY KEY, subscribed INTEGER NOT NULL DEFAULT 1)""",
+        "CREATE INDEX IF NOT EXISTS tasks_chat ON tasks(chat_id, status)",
+    ]
+
+
 # Per-user settings, added to the chats table (also upgrades older databases).
 CHAT_COLUMNS = {"tz": "TEXT", "morning": "TEXT", "evening": "TEXT",
                 "last_morning": "TEXT", "last_evening": "TEXT"}
 
 
 class Store:
-    def __init__(self, path: str = "tasks.db", default_tz="America/Chicago",
+    """Tasks, users and settings. `target` is a SQLite file path (or ':memory:')
+    or a Postgres URL like postgresql://user:pass@host:6543/postgres."""
+
+    def __init__(self, target: str = "tasks.db", default_tz="America/Chicago",
                  default_morning="07:00", default_evening="20:00"):
-        self.db = sqlite3.connect(path, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
-        self.db.executescript(SCHEMA)
-        have = {r[1] for r in self.db.execute("PRAGMA table_info(chats)")}
-        for col, typ in CHAT_COLUMNS.items():
-            if col not in have:
-                self.db.execute(f"ALTER TABLE chats ADD COLUMN {col} {typ}")
-        self.db.commit()
+        self.pg = target.startswith(("postgres://", "postgresql://"))
+        if self.pg:
+            import psycopg                                   # only needed for Postgres
+            from psycopg.rows import dict_row
+            # prepare_threshold=None: required for Supabase's connection pooler
+            self.db = psycopg.connect(target, autocommit=True, row_factory=dict_row,
+                                      prepare_threshold=None, connect_timeout=10)
+        else:
+            self.db = sqlite3.connect(target, check_same_thread=False)
+            self.db.row_factory = sqlite3.Row
+        for stmt in _schema(self.pg):
+            self._x(stmt)
+        if self.pg:
+            for col, typ in CHAT_COLUMNS.items():
+                self._x(f"ALTER TABLE chats ADD COLUMN IF NOT EXISTS {col} {typ}")
+        else:
+            have = {r[1] for r in self.db.execute("PRAGMA table_info(chats)")}
+            for col, typ in CHAT_COLUMNS.items():
+                if col not in have:
+                    self._x(f"ALTER TABLE chats ADD COLUMN {col} {typ}")
         self.defaults = {"tz": default_tz, "morning": default_morning, "evening": default_evening}
+
+    # ---- low-level helpers: same SQL for both databases ("?" placeholders)
+    def _run(self, sql, params=(), fetch=None):
+        if self.pg:
+            sql = sql.replace("?", "%s")
+        cur = self.db.execute(sql, params)
+        result = cur.fetchall() if fetch == "all" else cur.fetchone() if fetch == "one" else cur
+        if not self.pg:
+            self.db.commit()          # after fetching, so RETURNING rows are read first
+        return result
+
+    def _x(self, sql, params=()):
+        return self._run(sql, params)
+
+    def _all(self, sql, params=()):
+        return self._run(sql, params, "all")
+
+    def _one(self, sql, params=()):
+        return self._run(sql, params, "one")
 
     # ---- tasks
     def add(self, chat, title, due=None, priority=1) -> int:
-        cur = self.db.execute(
-            "INSERT INTO tasks(chat_id,title,due,priority,created_at) VALUES(?,?,?,?,?)",
+        row = self._one(
+            "INSERT INTO tasks(chat_id,title,due,priority,created_at) VALUES(?,?,?,?,?) RETURNING id",
             (chat, title, due.isoformat() if due else None, priority,
              dt.datetime.now().isoformat(timespec="seconds")))
-        self.db.commit()
-        return cur.lastrowid
+        return row["id"]
 
     def get(self, chat, tid):
-        return self.db.execute(
-            "SELECT * FROM tasks WHERE chat_id=? AND id=?", (chat, tid)).fetchone()
+        return self._one("SELECT * FROM tasks WHERE chat_id=? AND id=?", (chat, tid))
 
     def update(self, chat, tid, **fields):
         for k, v in fields.items():
             if isinstance(v, dt.date):
                 fields[k] = v.isoformat()
         cols = ", ".join(f"{k}=?" for k in fields)
-        self.db.execute(f"UPDATE tasks SET {cols} WHERE chat_id=? AND id=?",
-                        (*fields.values(), chat, tid))
-        self.db.commit()
+        self._x(f"UPDATE tasks SET {cols} WHERE chat_id=? AND id=?", (*fields.values(), chat, tid))
 
     def delete(self, chat, tid):
-        self.db.execute("DELETE FROM tasks WHERE chat_id=? AND id=?", (chat, tid))
-        self.db.commit()
+        self._x("DELETE FROM tasks WHERE chat_id=? AND id=?", (chat, tid))
 
     def open_tasks(self, chat):
-        return self.db.execute(
-            "SELECT * FROM tasks WHERE chat_id=? AND status!='done' "
-            "ORDER BY due IS NULL, due, priority DESC, id", (chat,)).fetchall()
+        return self._all(
+            "SELECT * FROM tasks WHERE chat_id=? AND status<>'done' "
+            "ORDER BY due IS NULL, due, priority DESC, id", (chat,))
 
     def recent_done(self, chat, limit=30):
-        return self.db.execute(
+        return self._all(
             "SELECT * FROM tasks WHERE chat_id=? AND status='done' "
-            "ORDER BY done_at DESC, id DESC LIMIT ?", (chat, limit)).fetchall()
+            "ORDER BY done_at DESC, id DESC LIMIT ?", (chat, limit))
 
     def done_on(self, chat, day: dt.date):
-        return self.db.execute(
+        return self._all(
             "SELECT * FROM tasks WHERE chat_id=? AND status='done' AND done_at=? ORDER BY id",
-            (chat, day.isoformat())).fetchall()
+            (chat, day.isoformat()))
 
     # ---- numbering shown to the user
     def set_shown(self, chat, ids):
-        self.db.execute("DELETE FROM shown WHERE chat_id=?", (chat,))
-        self.db.executemany("INSERT INTO shown VALUES(?,?,?)",
-                            [(chat, i + 1, t) for i, t in enumerate(ids)])
-        self.db.commit()
+        self._x("DELETE FROM shown WHERE chat_id=?", (chat,))
+        if ids:
+            marks = ",".join("(?,?,?)" for _ in ids)
+            flat = [v for i, t in enumerate(ids) for v in (chat, i + 1, t)]
+            self._x(f"INSERT INTO shown(chat_id,pos,task_id) VALUES {marks}", flat)
 
     def shown(self, chat) -> dict[int, int]:
-        rows = self.db.execute("SELECT pos, task_id FROM shown WHERE chat_id=?", (chat,))
-        return {r[0]: r[1] for r in rows}
+        rows = self._all("SELECT pos, task_id FROM shown WHERE chat_id=?", (chat,))
+        return {r["pos"]: r["task_id"] for r in rows}
 
     # ---- users, subscriptions and settings
     def ensure_chat(self, chat) -> bool:
         """Create the user with default settings if new. Returns True if new."""
-        cur = self.db.execute(
-            "INSERT OR IGNORE INTO chats(chat_id, subscribed, tz, morning, evening) VALUES(?,1,?,?,?)",
+        cur = self._x(
+            "INSERT INTO chats(chat_id, subscribed, tz, morning, evening) VALUES(?,1,?,?,?) "
+            "ON CONFLICT(chat_id) DO NOTHING",
             (chat, self.defaults["tz"], self.defaults["morning"], self.defaults["evening"]))
-        self.db.commit()
         return cur.rowcount == 1
 
     def chat(self, chat):
         self.ensure_chat(chat)
-        return self.db.execute("SELECT * FROM chats WHERE chat_id=?", (chat,)).fetchone()
+        return self._one("SELECT * FROM chats WHERE chat_id=?", (chat,))
 
     def set_chat(self, chat, **fields):
         self.ensure_chat(chat)
         cols = ", ".join(f"{k}=?" for k in fields)
-        self.db.execute(f"UPDATE chats SET {cols} WHERE chat_id=?", (*fields.values(), chat))
-        self.db.commit()
+        self._x(f"UPDATE chats SET {cols} WHERE chat_id=?", (*fields.values(), chat))
+
+    def claim(self, chat, which: str, day: dt.date) -> bool:
+        """Atomically mark today's morning/evening message as sent. Returns False if
+        another run already claimed it, so overlapping runs never double-send."""
+        col = {"morning": "last_morning", "evening": "last_evening"}[which]
+        cur = self._x(f"UPDATE chats SET {col}=? WHERE chat_id=? AND ({col} IS NULL OR {col}<>?)",
+                      (day.isoformat(), chat, day.isoformat()))
+        return cur.rowcount == 1
 
     def subscribe(self, chat, on=True):
         self.set_chat(chat, subscribed=int(on))
 
     def subscribers(self):
-        return [r[0] for r in self.db.execute("SELECT chat_id FROM chats WHERE subscribed=1")]
+        return [r["chat_id"] for r in self._all("SELECT chat_id FROM chats WHERE subscribed=1")]
 
     def subscriber_rows(self):
-        return self.db.execute("SELECT * FROM chats WHERE subscribed=1").fetchall()
+        return self._all("SELECT * FROM chats WHERE subscribed=1")
 
     def local_today(self, chat, now_utc: dt.datetime | None = None) -> dt.date:
         now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
@@ -651,10 +692,10 @@ def scheduled_messages(store: Store, now_utc: dt.datetime, grace_hours: float = 
                 continue
             h, m = map(int, hhmm.split(":"))
             start = dt.datetime.combine(today, dt.time(h, m), tzinfo=local.tzinfo)
-            if start <= local < start + dt.timedelta(hours=grace_hours):
+            if start <= local < start + dt.timedelta(hours=grace_hours) \
+                    and store.claim(c["chat_id"], which, today):
                 text = ("☀️ Good morning! Here's today:\n\n" + agenda(store, c["chat_id"], today)
                         if which == "morning" else recap(store, c["chat_id"], today))
-                store.set_chat(c["chat_id"], **{f"last_{which}": today.isoformat()})
                 out.append((c["chat_id"], text))
     return out
 

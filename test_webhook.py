@@ -1,0 +1,136 @@
+"""Tests for Vercel/serverless mode. Run with:  python -m unittest test_webhook.py
+The Flask endpoint tests are skipped automatically if Flask isn't installed."""
+import datetime as dt
+import importlib
+import os
+import unittest
+from unittest import mock
+
+import webhook
+from core import Store
+
+SECRET = "test-secret-123"
+
+
+def upd(text, chat=42, uid=42):
+    return {"update_id": 1, "message": {"message_id": 1, "chat": {"id": chat, "type": "private"},
+                                         "from": {"id": uid}, "text": text}}
+
+
+class WebhookLogicTests(unittest.TestCase):
+    def setUp(self):
+        self.s = Store(":memory:")
+        self.addCleanup(self.s.db.close)
+
+    def test_start_and_reply_shape(self):
+        r = webhook.handle_update(self.s, upd("/start"))
+        self.assertEqual(r["method"], "sendMessage")
+        self.assertEqual(r["chat_id"], 42)
+        self.assertIn("Welcome", r["text"])
+        r = webhook.handle_update(self.s, upd("add call mom tomorrow"))
+        self.assertIn("➕ call mom", r["text"])
+
+    def test_ignores_non_text_and_disallowed(self):
+        self.assertIsNone(webhook.handle_update(self.s, {"update_id": 2, "message": {"chat": {"id": 1}}}))
+        self.assertIsNone(webhook.handle_update(self.s, upd("hi", uid=7), allowed={1}))
+
+    def test_long_reply_is_trimmed(self):
+        self.assertLessEqual(len(webhook.fit("x\n" * 5000)), webhook.TELEGRAM_LIMIT)
+
+    def test_keys_are_derived_and_distinct(self):
+        w, c = webhook.webhook_key(SECRET), webhook.cron_key(SECRET)
+        self.assertNotEqual(w, c)
+        self.assertNotIn(SECRET, w + c)
+        self.assertTrue(webhook.check(c, webhook.cron_key(SECRET)))
+        self.assertFalse(webhook.check("", ""))
+        self.assertFalse(webhook.check(None, c))
+
+    def test_tick_sends_once_and_unsubscribes_blocked(self):
+        webhook.handle_update(self.s, upd("add pay rent today", chat=1, uid=1))
+        webhook.handle_update(self.s, upd("add stuff", chat=2, uid=2))
+        calls = []
+
+        def fake_send(token, method, payload):
+            calls.append(payload["chat_id"])
+            return {"ok": False, "error_code": 403} if payload["chat_id"] == 2 else {"ok": True}
+
+        seven_central = dt.datetime(2026, 11, 30, 13, 0, tzinfo=dt.timezone.utc)
+        r = webhook.run_tick(self.s, "T", seven_central, send=fake_send)
+        self.assertEqual((r["sent"], r["failed"]), (1, 1))
+        self.assertNotIn(2, self.s.subscribers())
+        r = webhook.run_tick(self.s, "T", seven_central + dt.timedelta(minutes=1), send=fake_send)
+        self.assertEqual(r["sent"], 0)                      # never twice in one day
+
+    def test_setup_registers_webhook_with_secret(self):
+        seen = {}
+
+        def fake_send(token, method, payload):
+            seen[method] = payload
+            return {"ok": True, "result": {"username": "my_planner_bot"}}
+
+        r = webhook.setup("T", "https://x.vercel.app/", SECRET, send=fake_send)
+        self.assertEqual(seen["setWebhook"]["url"], "https://x.vercel.app/api/telegram")
+        self.assertEqual(seen["setWebhook"]["secret_token"], webhook.webhook_key(SECRET))
+        self.assertEqual(r["bot_link"], "https://t.me/my_planner_bot")
+        self.assertEqual(r["cron_url"], f"https://x.vercel.app/api/tick?key={webhook.cron_key(SECRET)}")
+
+
+try:
+    import flask  # noqa: F401
+    HAVE_FLASK = True
+except ImportError:
+    HAVE_FLASK = False
+
+
+@unittest.skipUnless(HAVE_FLASK, "Flask not installed")
+class EndpointTests(unittest.TestCase):
+    def setUp(self):
+        env = {"APP_SECRET": SECRET, "TELEGRAM_BOT_TOKEN": "T", "DATABASE_URL": "postgresql://unused"}
+        p = mock.patch.dict(os.environ, env)
+        p.start()
+        self.addCleanup(p.stop)
+        self.store = Store(":memory:")
+        self.addCleanup(self.store.db.close)
+        m = mock.patch.object(webhook, "make_store", lambda: self.store)
+        m.start()
+        self.addCleanup(m.stop)
+        import api.index as index
+        self.index = importlib.reload(index)
+        self.c = self.index.app.test_client()
+
+    def test_health(self):
+        self.assertTrue(self.c.get("/").get_json()["configured"])
+
+    def test_webhook_requires_secret(self):
+        self.assertEqual(self.c.post("/api/telegram", json=upd("list")).status_code, 401)
+        r = self.c.post("/api/telegram", json=upd("add buy milk"),
+                        headers={"X-Telegram-Bot-Api-Secret-Token": webhook.webhook_key(SECRET)})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("buy milk", r.get_json()["text"])
+
+    def test_tick_requires_key(self):
+        self.assertEqual(self.c.get("/api/tick").status_code, 401)
+        self.assertEqual(self.c.get(f"/api/tick?key={SECRET}").status_code, 401)   # raw secret isn't the cron key
+        r = self.c.get(f"/api/tick?key={webhook.cron_key(SECRET)}")
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.get_json()["ok"])
+
+    def test_setup_requires_secret(self):
+        self.assertEqual(self.c.get("/api/setup").status_code, 401)
+        with mock.patch.object(webhook, "telegram",
+                               lambda t, m, p: {"ok": True, "result": {"username": "b"}}):
+            r = self.c.get(f"/api/setup?key={SECRET}", base_url="https://planner.vercel.app")
+        body = r.get_json()
+        self.assertTrue(body["webhook_connected"])
+        self.assertTrue(body["cron_url"].startswith("https://planner.vercel.app/api/tick?key="))
+
+    def test_error_still_returns_200(self):
+        with mock.patch.object(webhook, "handle_update", side_effect=RuntimeError("db down")):
+            r = self.c.post("/api/telegram", json=upd("list"),
+                            headers={"X-Telegram-Bot-Api-Secret-Token": webhook.webhook_key(SECRET)})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("went wrong", r.get_json()["text"])
+
+
+if __name__ == "__main__":
+    unittest.main()

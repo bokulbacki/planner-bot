@@ -44,7 +44,7 @@ log = logging.getLogger("planner")
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 # Blank = anyone can use the bot. Set to a comma-separated list of user ids to make it private.
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
-store = Store(db_path(),
+store = Store(os.getenv("DATABASE_URL") or db_path(),
               default_tz=os.getenv("TIMEZONE", "America/Chicago"),
               default_morning=os.getenv("MORNING_TIME", "07:00"),
               default_evening=os.getenv("EVENING_TIME", "20:00"))
@@ -103,7 +103,8 @@ def main():
     # Everything else, including /list, /help, /settings, /stop, goes to the parser.
     app.add_handler(MessageHandler(filters.TEXT, on_text))
     app.job_queue.run_repeating(tick, interval=60, first=5, name="tick")
-    log.info("Planner bot running. Database: %s. Access: %s.", db_path(),
+    log.info("Planner bot running. Database: %s. Access: %s.",
+             "Postgres (DATABASE_URL)" if os.getenv("DATABASE_URL") else db_path(),
              "private" if ALLOWED else "open to anyone")
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=False)
 

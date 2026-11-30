@@ -1,5 +1,6 @@
 """Run with:  python -m unittest test_core.py"""
 import datetime as dt
+import os
 import unittest
 
 from core import (Store, extract_meta, handle_message, parse_clock, parse_date, recap,
@@ -7,6 +8,18 @@ from core import (Store, extract_meta, handle_message, parse_clock, parse_date, 
 
 MON = dt.date(2026, 11, 30)   # a Monday
 CHAT = 1
+
+
+def new_store():
+    """In-memory SQLite by default. Set TEST_DATABASE_URL=postgresql://... to run
+    the same tests against Postgres (tables are dropped and recreated)."""
+    url = os.getenv("TEST_DATABASE_URL")
+    if not url:
+        return Store(":memory:")
+    s = Store(url)
+    for t in ("tasks", "shown", "chats"):
+        s._x(f"DROP TABLE IF EXISTS {t}")
+    return Store(url)
 
 
 class DateTests(unittest.TestCase):
@@ -32,8 +45,8 @@ class DateTests(unittest.TestCase):
 
 class FlowTests(unittest.TestCase):
     def setUp(self):
-        self.s = Store(":memory:")
-        self.addCleanup(self.s.db.close)
+        self.s = new_store()
+        self.addCleanup(getattr(self.s.db, "close", lambda: None))
 
     def say(self, text, day=MON):
         return handle_message(self.s, CHAT, text, day)
@@ -127,8 +140,8 @@ class FlowTests(unittest.TestCase):
 
 class SettingsAndScheduleTests(unittest.TestCase):
     def setUp(self):
-        self.s = Store(":memory:")
-        self.addCleanup(self.s.db.close)
+        self.s = new_store()
+        self.addCleanup(getattr(self.s.db, "close", lambda: None))
 
     def utc(self, y, mo, d, h, mi):
         return dt.datetime(y, mo, d, h, mi, tzinfo=dt.timezone.utc)
@@ -139,7 +152,7 @@ class SettingsAndScheduleTests(unittest.TestCase):
         self.assertIn("6:30 AM", handle_message(self.s, 5, "morning 6:30am", MON))
         self.assertEqual(self.s.chat(5)["morning"], "06:30")
         self.assertIn("off", handle_message(self.s, 5, "evening off", MON))
-        self.assertEqual(self.s.chat(5)["evening"], "")
+        self.assertFalse(self.s.chat(5)["evening"])          # "" or NULL both mean off
         self.assertIn("6:30 AM", handle_message(self.s, 5, "settings", MON))
         self.assertIn("don't know", handle_message(self.s, 5, "timezone narnia", MON))
 
