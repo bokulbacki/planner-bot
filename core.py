@@ -532,42 +532,95 @@ def fmt_task(t, today, show_due=True) -> str:
     return s
 
 
-def agenda(store: Store, chat: int, today: dt.date, include_upcoming=False, remember=True) -> str:
+# Bold markers: kept out of task titles, turned into Telegram HTML by to_html().
+B, _B, I, _I = "\x02", "\x03", "\x04", "\x05"
+
+
+def bold(text: str) -> str:
+    return f"{B}{text}{_B}"
+
+
+def italic(text: str) -> str:
+    return f"{I}{text}{_I}"
+
+
+def to_html(text: str) -> str:
+    """Escape everything (task titles included) for Telegram's HTML mode, then turn
+    the bold markers into <b> tags."""
+    import html
+    return (html.escape(text, quote=False).replace(B, "<b>").replace(_B, "</b>")
+            .replace(I, "<i>").replace(_I, "</i>"))
+
+
+def plain(text: str) -> str:
+    for m in (B, _B, I, _I):
+        text = text.replace(m, "")
+    return text
+
+
+def day_label(d: dt.date, today: dt.date) -> str:
+    name = d.strftime("%a, %b %-d")
+    if d == today + dt.timedelta(days=1):
+        return f"Tomorrow · {name}"
+    return name
+
+
+def agenda(store: Store, chat: int, today: dt.date, include_upcoming=False, remember=True,
+           days_ahead: int = 7) -> str:
+    """Today first (overdue at its top), then Upcoming grouped by day, then Anytime."""
     iso = today.isoformat()
+    horizon = (today + dt.timedelta(days=days_ahead)).isoformat()
     tasks = store.open_tasks(chat)
     overdue = [t for t in tasks if t["due"] and t["due"] < iso]
     todays = [t for t in tasks if t["due"] == iso]
+    upcoming = [t for t in tasks if t["due"] and t["due"] > iso
+                and (include_upcoming or t["due"] <= horizon)]
+    later = [t for t in tasks if t["due"] and t["due"] > horizon] if not include_upcoming else []
     anytime = [t for t in tasks if not t["due"]]
-    upcoming = [t for t in tasks if t["due"] and t["due"] > iso]
-    sections = [("⚠️ Overdue", overdue, True), (f"📅 Today ({today.strftime('%a %b %-d')})", todays, False),
-                ("🗂 Anytime", anytime, False)]
-    if include_upcoming:
-        sections.append(("🔜 Upcoming", upcoming, True))
+
     lines, ids = [], []
-    for name, items, show_due in sections:
-        if not items:
-            continue
-        if lines:
-            lines.append("")
-        lines.append(name)
-        for t in items:
-            ids.append(t["id"])
-            lines.append(f"{len(ids)}. {fmt_task(t, today, show_due)}")
+
+    def item(t, extra=""):
+        ids.append(t["id"])
+        lines.append(f"{len(ids)}. {fmt_task(t, today, show_due=False)}{extra}")
+
+    if overdue or todays or upcoming or anytime:
+        lines.append(bold(f"📅 Today · {today.strftime('%a, %b %-d')}"))
+        for t in overdue:
+            was = fmt_due(dt.date.fromisoformat(t["due"]), today)
+            item(t, f"  ⚠️ was due {was}")
+        for t in todays:
+            item(t)
+        if not overdue and not todays:
+            lines.append("Nothing due today 🎉")
+    if upcoming:
+        lines += ["", bold("🔜 Upcoming")]
+        current = None
+        for t in upcoming:
+            if t["due"] != current:
+                current = t["due"]
+                lines.append(italic(day_label(dt.date.fromisoformat(current), today)))
+            item(t)
+    if anytime:
+        lines += ["", bold("🗂 Anytime")]
+        for t in anytime:
+            item(t)
+
     if remember:
         store.set_shown(chat, ids)
     if not ids:
-        msg = "🎉 Nothing due. Add something with 'add …'."
-        if upcoming and not include_upcoming:
-            msg += f"\n({len(upcoming)} upcoming. Send 'all' to see them.)"
+        msg = "🎉 Nothing on your list. Add something, like 'call mom tomorrow'."
+        if later:
+            msg += f"\n(+{len(later)} later. Send 'all' to see them.)"
         return msg
-    if upcoming and not include_upcoming:
-        lines.append(f"\n+{len(upcoming)} upcoming. Send 'all' to see them.")
+    if later:
+        lines.append(f"\n+{len(later)} later. Send 'all' to see them.")
     return "\n".join(lines)
 
 
 def recap(store: Store, chat: int, today: dt.date) -> str:
     done = store.done_on(chat, today)
-    lines = [f"🌙 Evening check-in: {len(done)} done today"]
+    lines = [bold(f"🌙 Evening check-in: {len(done)} done today")]
     lines += [f"✅ {t['title']}" for t in done]
     iso = today.isoformat()
     left = [t for t in store.open_tasks(chat) if t["due"] and t["due"] <= iso]
@@ -727,7 +780,7 @@ def scheduled_messages(store: Store, now_utc: dt.datetime, grace_hours: float = 
             start = dt.datetime.combine(today, dt.time(h, m), tzinfo=local.tzinfo)
             if start <= local < start + dt.timedelta(hours=grace_hours) \
                     and store.claim(c["chat_id"], which, today):
-                text = ("☀️ Good morning! Here's today:\n\n" + agenda(store, c["chat_id"], today)
+                text = (bold("☀️ Good morning!") + "\n\n" + agenda(store, c["chat_id"], today)
                         if which == "morning" else recap(store, c["chat_id"], today))
                 out.append((c["chat_id"], text))
     return out

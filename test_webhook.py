@@ -27,6 +27,7 @@ class WebhookLogicTests(unittest.TestCase):
     def test_start_and_reply_shape(self):
         r = webhook.handle_update(self.s, upd("/start"))
         self.assertEqual(r["method"], "sendMessage")
+        self.assertEqual(r["parse_mode"], "HTML")
         self.assertEqual(r["chat_id"], 42)
         self.assertIn("Welcome", r["text"])
         r = webhook.handle_update(self.s, upd("add call mom tomorrow"))

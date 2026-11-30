@@ -3,8 +3,8 @@ import datetime as dt
 import os
 import unittest
 
-from core import (Store, extract_meta, handle_message, parse_clock, parse_date, recap,
-                  scheduled_messages)
+from core import (Store, extract_meta, handle_message, parse_clock, parse_date, plain, recap,
+                  scheduled_messages, to_html)
 
 MON = dt.date(2026, 11, 30)   # a Monday
 CHAT = 1
@@ -123,8 +123,8 @@ class FlowTests(unittest.TestCase):
     def test_overdue_shows_next_day(self):
         self.say("add pay rent today")
         r = self.say("list", day=MON + dt.timedelta(days=2))
-        self.assertIn("⚠️ Overdue", r)
-        self.assertIn("pay rent · Mon", r)
+        self.assertIn("pay rent  ⚠️ was due Mon", r)
+        self.assertLess(r.index("Today"), r.index("pay rent"))          # overdue sits at the top of Today
 
     def test_slash_and_noop(self):
         self.assertIn("Here's what I understand", self.say("/help@MyPlannerBot"))
@@ -136,6 +136,32 @@ class FlowTests(unittest.TestCase):
         r = handle_message(self.s, CHAT, "hit the gym this morning, also need milk tmrw?", MON, llm=fake)
         self.assertIn("✅ gym", r)
         self.assertIn("➕ buy milk", r)
+
+
+class LayoutTests(unittest.TestCase):
+    def setUp(self):
+        self.s = new_store()
+        self.addCleanup(getattr(self.s.db, "close", lambda: None))
+
+    def test_order_today_upcoming_anytime(self):
+        handle_message(self.s, CHAT, "add fix window, add verse tomorrow, add report today, "
+                                     "add donations fri, add trip 12/20", MON)
+        r = plain(handle_message(self.s, CHAT, "list", MON))
+        order = [r.index(x) for x in ("📅 Today · Mon, Nov 30", "1. report", "🔜 Upcoming",
+                                      "Tomorrow · Tue, Dec 1", "2. verse", "Fri, Dec 4", "3. donations",
+                                      "🗂 Anytime", "4. fix window", "+1 later")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("Sun, Dec 20\n4. trip", plain(handle_message(self.s, CHAT, "all", MON)))
+
+    def test_empty_today_says_so(self):
+        handle_message(self.s, CHAT, "add verse tomorrow", MON)
+        self.assertIn("Nothing due today", plain(handle_message(self.s, CHAT, "list", MON)))
+
+    def test_html_escapes_titles_and_bolds_headers(self):
+        handle_message(self.s, CHAT, "add buy <milk> & eggs today", MON)
+        h = to_html(handle_message(self.s, CHAT, "list", MON))
+        self.assertIn("<b>📅 Today · Mon, Nov 30</b>", h)
+        self.assertIn("buy &lt;milk&gt; &amp; eggs", h)
 
 
 class SettingsAndScheduleTests(unittest.TestCase):

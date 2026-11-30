@@ -15,7 +15,7 @@ from pathlib import Path
 from telegram import BotCommand, Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from core import HELP, Store, claude_rewriter, handle_message, ollama_rewriter, scheduled_messages, welcome
+from core import HELP, Store, claude_rewriter, handle_message, ollama_rewriter, scheduled_messages, to_html, welcome
 
 
 def load_env(path=".env"):
@@ -66,21 +66,21 @@ def allowed(update: Update) -> bool:
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if allowed(update):
-        await update.message.reply_text(welcome(store, update.effective_chat.id))
+        await update.message.reply_text(to_html(welcome(store, update.effective_chat.id)), parse_mode="HTML")
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     if not allowed(update) or not update.message or not update.message.text:
         return
     reply = handle_message(store, update.effective_chat.id, update.message.text, llm=llm)
-    await update.message.reply_text(reply)
+    await update.message.reply_text(to_html(reply), parse_mode="HTML")
 
 
 async def tick(ctx: ContextTypes.DEFAULT_TYPE):
     """Runs every minute; sends each user's morning/evening message at their local time."""
     for chat, text in scheduled_messages(store, dt.datetime.now(dt.timezone.utc)):
         try:
-            await ctx.bot.send_message(chat, text)
+            await ctx.bot.send_message(chat, to_html(text), parse_mode="HTML")
         except Exception as e:                    # e.g. user blocked the bot
             log.warning("Could not message %s: %s", chat, e)
             if "blocked" in str(e).lower() or "deactivated" in str(e).lower():

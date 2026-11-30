@@ -19,7 +19,7 @@ import re
 import urllib.error
 import urllib.request
 
-from core import Store, claude_rewriter, handle_message, scheduled_messages, welcome
+from core import Store, claude_rewriter, handle_message, scheduled_messages, to_html, welcome
 
 TELEGRAM_LIMIT = 4096
 
@@ -142,7 +142,7 @@ def handle_update(store: Store, update: dict, allowed: set[int] | None = None, l
         reply = welcome(store, chat)
     else:
         reply = handle_message(store, chat, text, llm=llm)
-    return {"method": "sendMessage", "chat_id": chat, "text": fit(reply)}
+    return {"method": "sendMessage", "chat_id": chat, "text": to_html(fit(reply)), "parse_mode": "HTML"}
 
 
 def run_tick(store: Store, token: str, now_utc: dt.datetime | None = None, send=None) -> dict:
@@ -151,7 +151,7 @@ def run_tick(store: Store, token: str, now_utc: dt.datetime | None = None, send=
     now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
     sent, failed = 0, 0
     for chat, text in scheduled_messages(store, now_utc):
-        res = send(token, "sendMessage", {"chat_id": chat, "text": fit(text)})
+        res = send(token, "sendMessage", {"chat_id": chat, "text": to_html(fit(text)), "parse_mode": "HTML"})
         if res.get("ok"):
             sent += 1
         else:
