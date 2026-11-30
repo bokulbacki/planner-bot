@@ -132,7 +132,7 @@ class FlowTests(unittest.TestCase):
 
     def test_llm_fallback(self):
         self.say("add call mom, gym")
-        fake = lambda text, listing, today: "done 2\nadd buy milk tomorrow"
+        fake = lambda text, listing, today, **kw: "done 2\nadd buy milk tomorrow"
         r = handle_message(self.s, CHAT, "hit the gym this morning, also need milk tmrw?", MON, llm=fake)
         self.assertIn("✅ gym", r)
         self.assertIn("➕ buy milk", r)

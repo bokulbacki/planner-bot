@@ -177,6 +177,43 @@ class ClaudeInterpreterTests(unittest.TestCase):
                 webhook.handle_update(self.s, upd(m), llm=llm)
         self.assertEqual(calls, [])
 
+    def test_unclear_message_gets_a_question_then_uses_the_answer(self):
+        sent = []
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("ASK: Do you mean the window repair or the donations?", sent):
+            r = webhook.handle_update(self.s, upd("finished that thing"), llm=llm)
+        self.assertEqual(r["text"], "❓ Do you mean the window repair or the donations?")
+        self.assertEqual(len(self.s.open_tasks(42)), 2)              # nothing changed yet
+        with self.claude_says("done 1", sent):
+            r = webhook.handle_update(self.s, upd("the window"), llm=llm)
+        self.assertIn("✅ fix passenger left window", r["text"])
+        second_prompt = sent[1][2]["messages"][0]["content"]
+        self.assertIn("Earlier they wrote: finished that thing", second_prompt)
+        self.assertIn("You asked them: Do you mean the window repair", second_prompt)
+        self.assertIsNone(self.s.pending(42))                       # question is cleared
+
+    def test_off_topic_question_gets_an_answer(self):
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("REPLY: I can't check live weather from here. A weather app will have today's forecast."):
+            r = webhook.handle_update(self.s, upd("what is the weather today"), llm=llm)
+        self.assertIn("can't check live weather", r["text"])
+        self.assertEqual(len(self.s.open_tasks(42)), 2)
+
+    def test_task_plus_reply_together(self):
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("add Buy an umbrella 2026-12-01\nREPLY: Good idea, I can't check the forecast though."):
+            r = webhook.handle_update(self.s, upd("buy an umbrella tomorrow, will it rain?"), llm=llm)
+        self.assertTrue(r["text"].startswith("Good idea"))
+        self.assertIn("➕ Buy an umbrella", r["text"])
+
+    def test_prompt_mentions_no_live_data_and_timezone(self):
+        sent = []
+        llm = core.claude_rewriter("sk-test")
+        with self.claude_says("REPLY: hi", sent):
+            webhook.handle_update(self.s, upd("hello there"), llm=llm)
+        self.assertIn("no internet or live data", sent[0][2]["system"])
+        self.assertIn("Their time zone: America/Chicago", sent[0][2]["messages"][0]["content"])
+
     def test_named_task_goes_to_claude(self):
         calls = []
         llm = core.claude_rewriter("sk-test")
