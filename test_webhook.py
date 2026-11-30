@@ -39,6 +39,10 @@ class WebhookLogicTests(unittest.TestCase):
             self.assertEqual(webhook.database_url(), "postgres://u:p@h:6543/postgres?sslmode=require")
         with mock.patch.dict(os.environ, {"DATABASE_URL": "postgresql://a@b/c", "POSTGRES_URL": "postgres://x"}, clear=True):
             self.assertEqual(webhook.database_url(), "postgresql://a@b/c")
+        with mock.patch.dict(os.environ, {"Supabase_Key": "postgresql://q@r/s"}, clear=True):
+            self.assertEqual(webhook.database_url(), "postgresql://q@r/s")
+        with mock.patch.dict(os.environ, {"Supabase_Key": "sb_publishable_abc"}, clear=True):
+            self.assertEqual(webhook.database_url(), "")
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(webhook.database_url(), "")
 

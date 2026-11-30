@@ -60,11 +60,12 @@ _NON_LIBPQ = {"supa", "pgbouncer", "connection_limit", "pool_timeout", "schema"}
 
 def database_url() -> str:
     """DATABASE_URL if set; otherwise the variable Vercel's Supabase integration adds."""
-    for name in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL"):
-        url = env(name)
-        if url:
-            break
-    else:
+    url = next((env(n) for n in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL") if env(n)), "")
+    if not url:
+        # Accept a connection string saved under any other name (e.g. "Supabase_Key").
+        url = next((v.strip() for k, v in sorted(os.environ.items())
+                    if v.strip().startswith(("postgres://", "postgresql://"))), "")
+    if not url:
         return ""
     base, _, query = url.partition("?")
     keep = [kv for kv in query.split("&") if kv and kv.split("=", 1)[0] not in _NON_LIBPQ]
