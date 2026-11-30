@@ -13,6 +13,7 @@ import re
 import sqlite3
 import urllib.request
 from dataclasses import dataclass, field
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 # =========================================================================
 # Storage
@@ -38,13 +39,23 @@ CREATE TABLE IF NOT EXISTS chats(
     chat_id INTEGER PRIMARY KEY, subscribed INTEGER NOT NULL DEFAULT 1
 );
 """
+# Per-user settings, added to the chats table (also upgrades older databases).
+CHAT_COLUMNS = {"tz": "TEXT", "morning": "TEXT", "evening": "TEXT",
+                "last_morning": "TEXT", "last_evening": "TEXT"}
 
 
 class Store:
-    def __init__(self, path: str = "tasks.db"):
+    def __init__(self, path: str = "tasks.db", default_tz="America/Chicago",
+                 default_morning="07:00", default_evening="20:00"):
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        have = {r[1] for r in self.db.execute("PRAGMA table_info(chats)")}
+        for col, typ in CHAT_COLUMNS.items():
+            if col not in have:
+                self.db.execute(f"ALTER TABLE chats ADD COLUMN {col} {typ}")
+        self.db.commit()
+        self.defaults = {"tz": default_tz, "morning": default_morning, "evening": default_evening}
 
     # ---- tasks
     def add(self, chat, title, due=None, priority=1) -> int:
@@ -98,16 +109,37 @@ class Store:
         rows = self.db.execute("SELECT pos, task_id FROM shown WHERE chat_id=?", (chat,))
         return {r[0]: r[1] for r in rows}
 
-    # ---- subscriptions (who gets the daily messages)
-    def subscribe(self, chat, on=True):
-        self.db.execute(
-            "INSERT INTO chats(chat_id, subscribed) VALUES(?,?) "
-            "ON CONFLICT(chat_id) DO UPDATE SET subscribed=excluded.subscribed",
-            (chat, int(on)))
+    # ---- users, subscriptions and settings
+    def ensure_chat(self, chat) -> bool:
+        """Create the user with default settings if new. Returns True if new."""
+        cur = self.db.execute(
+            "INSERT OR IGNORE INTO chats(chat_id, subscribed, tz, morning, evening) VALUES(?,1,?,?,?)",
+            (chat, self.defaults["tz"], self.defaults["morning"], self.defaults["evening"]))
         self.db.commit()
+        return cur.rowcount == 1
+
+    def chat(self, chat):
+        self.ensure_chat(chat)
+        return self.db.execute("SELECT * FROM chats WHERE chat_id=?", (chat,)).fetchone()
+
+    def set_chat(self, chat, **fields):
+        self.ensure_chat(chat)
+        cols = ", ".join(f"{k}=?" for k in fields)
+        self.db.execute(f"UPDATE chats SET {cols} WHERE chat_id=?", (*fields.values(), chat))
+        self.db.commit()
+
+    def subscribe(self, chat, on=True):
+        self.set_chat(chat, subscribed=int(on))
 
     def subscribers(self):
         return [r[0] for r in self.db.execute("SELECT chat_id FROM chats WHERE subscribed=1")]
+
+    def subscriber_rows(self):
+        return self.db.execute("SELECT * FROM chats WHERE subscribed=1").fetchall()
+
+    def local_today(self, chat, now_utc: dt.datetime | None = None) -> dt.date:
+        now_utc = now_utc or dt.datetime.now(dt.timezone.utc)
+        return now_utc.astimezone(ZoneInfo(self.chat(chat)["tz"])).date()
 
 
 # =========================================================================
@@ -228,7 +260,7 @@ RE_LIST = re.compile(
     r"^(?:list|ls|today|tasks|todo|agenda|show|show list|what'?s (?:on|up|today|left)"
     r"|what do i have(?: today)?|\?)$", re.I)
 RE_ALL = re.compile(r"^(?:all|everything|upcoming|week|this week|show all|list all)$", re.I)
-RE_HELP = re.compile(r"^(?:help|commands|how does this work|start)$", re.I)
+RE_HELP = re.compile(r"^(?:help|commands|how does this work)$", re.I)
 RE_RECAP = re.compile(r"^(?:recap|summary|how did i do|progress)$", re.I)
 RE_ROLL = re.compile(r"^(?:roll|roll over|rollover|carry over)$", re.I)
 RE_NOOP = re.compile(
@@ -484,16 +516,163 @@ HELP = """Here's what I understand. Combine with commas or "and":
 🗑 delete 5
 📋 list   ·   all   ·   recap   ·   roll   (move today's leftovers to tomorrow)
 
+⚙️ settings   ·   timezone eastern   ·   morning 6:30am   ·   evening off   ·   stop
+
 Dates: today, tomorrow, mon–sun, next fri, in 3 days, next week, 12/15
 Example: done 1 and 3, push 2 to thursday, add gym tonight"""
+
+
+# =========================================================================
+# Per-user settings
+# =========================================================================
+
+TZ_ALIASES = {
+    "eastern": "America/New_York", "et": "America/New_York", "est": "America/New_York",
+    "edt": "America/New_York", "new york": "America/New_York",
+    "central": "America/Chicago", "ct": "America/Chicago", "cst": "America/Chicago",
+    "cdt": "America/Chicago", "chicago": "America/Chicago",
+    "mountain": "America/Denver", "mt": "America/Denver", "mst": "America/Denver",
+    "mdt": "America/Denver", "denver": "America/Denver", "arizona": "America/Phoenix",
+    "pacific": "America/Los_Angeles", "pt": "America/Los_Angeles", "pst": "America/Los_Angeles",
+    "pdt": "America/Los_Angeles", "los angeles": "America/Los_Angeles",
+    "alaska": "America/Anchorage", "hawaii": "Pacific/Honolulu",
+    "uk": "Europe/London", "london": "Europe/London", "utc": "UTC", "gmt": "UTC",
+}
+
+RE_SET_TZ = re.compile(r"^(?:set\s+)?(?:my\s+)?(?:time\s*zone|tz)\s+(?:to\s+|is\s+)?(?P<v>.+)$", re.I)
+RE_SET_TIME = re.compile(
+    r"^(?:set\s+)?(?:my\s+)?(?P<which>morning|evening)(?:\s+(?:time|message|list|check-?in|recap))?"
+    r"\s+(?:to\s+|at\s+)?(?P<v>.+)$", re.I)
+RE_SETTINGS = re.compile(r"^(?:settings|my settings|preferences|prefs)$", re.I)
+RE_STOP = re.compile(r"^(?:stop|pause|unsubscribe|mute)$", re.I)
+RE_START = re.compile(r"^(?:start|resume|subscribe|unmute)$", re.I)
+
+
+def parse_tz(s: str) -> str | None:
+    s = s.strip().strip(".")
+    name = TZ_ALIASES.get(s.lower(), s)
+    for cand in (name, "/".join(p[:1].upper() + p[1:] for p in name.split("/"))):
+        try:
+            ZoneInfo(cand)
+            return cand
+        except (ZoneInfoNotFoundError, ValueError):
+            continue
+    return None
+
+
+def parse_clock(s: str) -> str | None:
+    """'6:30am' -> '06:30', '18:00' -> '18:00', 'off' -> '' ; None if not a time."""
+    s = s.strip().lower().replace(".", "")
+    if s in ("off", "none", "never", "disable", "disabled", "no"):
+        return ""
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm|a|p)?", s)
+    if not m:
+        return None
+    h, mi = int(m[1]), int(m[2] or 0)
+    if m[3]:
+        if not 1 <= h <= 12:
+            return None
+        h = h % 12 + (12 if m[3].startswith("p") else 0)
+    if h > 23 or mi > 59:
+        return None
+    return f"{h:02d}:{mi:02d}"
+
+
+def fmt_clock(hhmm: str) -> str:
+    if not hhmm:
+        return "off"
+    h, m = map(int, hhmm.split(":"))
+    return dt.time(h, m).strftime("%-I:%M %p")
+
+
+def settings_text(store: Store, chat: int) -> str:
+    c = store.chat(chat)
+    return (f"⚙️ Your settings\n"
+            f"Time zone: {c['tz']}\n"
+            f"Morning list: {fmt_clock(c['morning'] or '')}\n"
+            f"Evening check-in: {fmt_clock(c['evening'] or '')}\n"
+            f"Daily messages: {'on' if c['subscribed'] else 'paused'}\n\n"
+            "Change with e.g. 'timezone eastern', 'morning 6:30am', 'evening off', 'stop' / 'start'.")
+
+
+def welcome(store: Store, chat: int) -> str:
+    store.ensure_chat(chat)
+    store.subscribe(chat, True)
+    c = store.chat(chat)
+    evening = f" and check in at {fmt_clock(c['evening'])}" if c["evening"] else ""
+    return (f"👋 Welcome to your planner!\n\n"
+            f"I'll send your to-do list every morning at {fmt_clock(c['morning'])}{evening} "
+            f"({c['tz']}). Not your time zone? Reply e.g. 'timezone eastern' or 'timezone pacific'.\n\n"
+            "Try it now: reply 'add call mom tomorrow'.\n\n" + HELP)
+
+
+def handle_settings(store: Store, chat: int, text: str) -> str | None:
+    """Return a reply if the message is a settings command, else None."""
+    t = text.strip().rstrip("!.")
+    if RE_SETTINGS.match(t):
+        return settings_text(store, chat)
+    if RE_STOP.match(t):
+        store.subscribe(chat, False)
+        return "⏸ Daily messages paused. Your tasks are kept. Send 'start' to turn them back on."
+    if RE_START.match(t):
+        return welcome(store, chat)
+    m = RE_SET_TZ.match(t)
+    if m:
+        tz = parse_tz(m["v"])
+        if not tz:
+            return ("❓ I don't know that time zone. Try eastern, central, mountain, pacific, "
+                    "or a name like America/New_York or Europe/London.")
+        store.set_chat(chat, tz=tz)
+        return f"🌎 Time zone set to {tz}."
+    m = RE_SET_TIME.match(t)
+    if m:
+        clock = parse_clock(m["v"])
+        if clock is None:
+            if t.lower().startswith("set"):
+                return "❓ Use a time like 6:30am or 18:00, or 'off'."
+            return None                      # e.g. "evening walk with dog" -> a task
+        which = m["which"].lower()
+        store.set_chat(chat, **{which: clock})
+        label = "Morning list" if which == "morning" else "Evening check-in"
+        return f"⏰ {label}: {fmt_clock(clock)}" + ("" if clock else " (turned off)")
+    return None
+
+
+def scheduled_messages(store: Store, now_utc: dt.datetime, grace_hours: float = 3) -> list[tuple[int, str]]:
+    """Messages due right now. Call about once a minute. Each user gets each message once
+    per day, in their own time zone; if the bot was down, it catches up within grace_hours."""
+    out = []
+    for c in store.subscriber_rows():
+        local = now_utc.astimezone(ZoneInfo(c["tz"]))
+        today = local.date()
+        for which in ("morning", "evening"):
+            hhmm = c[which]
+            if not hhmm or c[f"last_{which}"] == today.isoformat():
+                continue
+            h, m = map(int, hhmm.split(":"))
+            start = dt.datetime.combine(today, dt.time(h, m), tzinfo=local.tzinfo)
+            if start <= local < start + dt.timedelta(hours=grace_hours):
+                text = ("☀️ Good morning! Here's today:\n\n" + agenda(store, c["chat_id"], today)
+                        if which == "morning" else recap(store, c["chat_id"], today))
+                store.set_chat(c["chat_id"], **{f"last_{which}": today.isoformat()})
+                out.append((c["chat_id"], text))
+    return out
 
 
 # =========================================================================
 # Main entry: one incoming message -> one reply
 # =========================================================================
 
-def handle_message(store: Store, chat: int, text: str, today: dt.date, llm=None) -> str:
+def handle_message(store: Store, chat: int, text: str, today: dt.date | None = None, llm=None) -> str:
     text = re.sub(r"^/(\w+)(@\w+)?", r"\1", text.strip())   # "/list@MyBot" -> "list"
+    if store.ensure_chat(chat):                              # brand-new user
+        if not RE_START.match(text) and not RE_STOP.match(text):
+            store.subscribe(chat, True)
+    if today is None:
+        today = store.local_today(chat)
+    reply = handle_settings(store, chat, text)
+    if reply is not None:
+        return reply
     if not store.shown(chat):
         agenda(store, chat, today)                           # make sure numbers exist
     res = Resolver(store, chat)

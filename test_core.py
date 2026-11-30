@@ -2,7 +2,8 @@
 import datetime as dt
 import unittest
 
-from core import Store, handle_message, parse_date, extract_meta, recap
+from core import (Store, extract_meta, handle_message, parse_clock, parse_date, recap,
+                  scheduled_messages)
 
 MON = dt.date(2026, 11, 30)   # a Monday
 CHAT = 1
@@ -32,6 +33,7 @@ class DateTests(unittest.TestCase):
 class FlowTests(unittest.TestCase):
     def setUp(self):
         self.s = Store(":memory:")
+        self.addCleanup(self.s.db.close)
 
     def say(self, text, day=MON):
         return handle_message(self.s, CHAT, text, day)
@@ -121,6 +123,66 @@ class FlowTests(unittest.TestCase):
         r = handle_message(self.s, CHAT, "hit the gym this morning, also need milk tmrw?", MON, llm=fake)
         self.assertIn("✅ gym", r)
         self.assertIn("➕ buy milk", r)
+
+
+class SettingsAndScheduleTests(unittest.TestCase):
+    def setUp(self):
+        self.s = Store(":memory:")
+        self.addCleanup(self.s.db.close)
+
+    def utc(self, y, mo, d, h, mi):
+        return dt.datetime(y, mo, d, h, mi, tzinfo=dt.timezone.utc)
+
+    def test_new_user_defaults_and_settings(self):
+        r = handle_message(self.s, 5, "timezone eastern", MON)
+        self.assertIn("America/New_York", r)
+        self.assertIn("6:30 AM", handle_message(self.s, 5, "morning 6:30am", MON))
+        self.assertEqual(self.s.chat(5)["morning"], "06:30")
+        self.assertIn("off", handle_message(self.s, 5, "evening off", MON))
+        self.assertEqual(self.s.chat(5)["evening"], "")
+        self.assertIn("6:30 AM", handle_message(self.s, 5, "settings", MON))
+        self.assertIn("don't know", handle_message(self.s, 5, "timezone narnia", MON))
+
+    def test_evening_walk_is_a_task_not_a_setting(self):
+        self.assertIn("➕ evening walk with dog", handle_message(self.s, 6, "evening walk with dog", MON))
+
+    def test_start_bare_vs_start_n(self):
+        self.assertIn("Welcome", handle_message(self.s, 7, "/start", MON))
+        handle_message(self.s, 7, "add thing", MON)
+        self.assertIn("🔄 thing", handle_message(self.s, 7, "start 1", MON))
+
+    def test_stop_pauses(self):
+        handle_message(self.s, 8, "add x", MON)
+        handle_message(self.s, 8, "stop", MON)
+        self.assertNotIn(8, self.s.subscribers())
+
+    def test_schedule_per_timezone_once_per_day(self):
+        handle_message(self.s, 1, "add call mom today", MON)       # Central, 7:00
+        handle_message(self.s, 2, "timezone eastern", MON)         # Eastern, 7:00
+        # 12:00 UTC = 7:00 Eastern = 6:00 Central
+        sent = scheduled_messages(self.s, self.utc(2026, 11, 30, 12, 0))
+        self.assertEqual([c for c, _ in sent], [2])
+        # 13:01 UTC = 7:01 Central; Eastern already sent today
+        sent = scheduled_messages(self.s, self.utc(2026, 11, 30, 13, 1))
+        self.assertEqual([c for c, _ in sent], [1])
+        self.assertIn("call mom", sent[0][1])
+        self.assertEqual(scheduled_messages(self.s, self.utc(2026, 11, 30, 13, 2)), [])
+        # Evening 20:00 Central = 02:00 UTC next day
+        sent = scheduled_messages(self.s, self.utc(2026, 12, 1, 2, 0))
+        self.assertIn((1, True), [(c, "Evening check-in" in t) for c, t in sent])
+
+    def test_no_catch_up_after_grace(self):
+        handle_message(self.s, 1, "add a", MON)
+        # 11:00 Central, 4h after 7:00 -> too late, skip
+        self.assertEqual(scheduled_messages(self.s, self.utc(2026, 11, 30, 17, 0)), [])
+
+    def test_clock_parsing(self):
+        self.assertEqual(parse_clock("7am"), "07:00")
+        self.assertEqual(parse_clock("12pm"), "12:00")
+        self.assertEqual(parse_clock("12am"), "00:00")
+        self.assertEqual(parse_clock("18:45"), "18:45")
+        self.assertIsNone(parse_clock("25:00"))
+        self.assertIsNone(parse_clock("walk"))
 
 
 if __name__ == "__main__":

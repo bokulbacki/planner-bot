@@ -71,10 +71,9 @@ if systemctl is-active --quiet $SERVICE; then
   echo
   echo "✅ Bot is running. It restarts automatically after reboots or crashes."
   echo
-  echo "Next: open your bot in Telegram and send /start."
-  echo "It replies with your user id. Lock the bot to you with:"
-  echo "   nano $DIR/.env          # set ALLOWED_USER_IDS=<your id>"
-  echo "   sudo systemctl restart $SERVICE"
+  echo "Next: open your bot in Telegram and press Start."
+  echo "Anyone with the bot's link can use it. To make it private, set"
+  echo "ALLOWED_USER_IDS in $DIR/.env and run: sudo systemctl restart $SERVICE"
   echo
   echo "Logs:    journalctl -u $SERVICE -f"
   echo "Update:  re-run this same command"
