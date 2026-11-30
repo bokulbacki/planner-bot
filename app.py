@@ -1,5 +1,5 @@
 """
-Vercel entry point. Every URL is routed here (see vercel.json).
+Vercel entry point (Vercel runs the Flask `app` in this file automatically).
 
   POST /api/telegram        Telegram delivers messages here (checked with a secret header)
   GET  /api/tick?key=...    cron-job.org calls this every minute
@@ -8,13 +8,10 @@ Vercel entry point. Every URL is routed here (see vercel.json).
 """
 import logging
 import os
-import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from flask import Flask, jsonify, request
 
-from flask import Flask, jsonify, request  # noqa: E402
-
-import webhook  # noqa: E402
+import webhook
 
 app = Flask(__name__)
 log = logging.getLogger("planner")

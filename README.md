@@ -151,7 +151,7 @@ It installs everything and runs the bot as a service that survives reboots. Re-r
 
 - `core.py`: storage (SQLite file or Postgres URL), plain-English parser, per-user settings and scheduling
 - `bot.py`: always-on mode (Railway, your computer); polls Telegram and checks the schedule every minute
-- `webhook.py` + `api/index.py`: serverless mode (Vercel); same logic, triggered by Telegram and cron-job.org
+- `webhook.py` + `app.py`: serverless mode (Vercel); same logic, triggered by Telegram and cron-job.org
 - Tests: `python -m unittest test_core.py test_webhook.py`. GitHub Actions runs them on every push, against both SQLite and a real Postgres database.
 
 If the bot was offline at someone's message time, it catches up within 3 hours. After that, it skips to the next day. Each scheduled message is claimed in the database before it's sent, so overlapping runs never send it twice.

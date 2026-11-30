@@ -1,5 +1,5 @@
 """
-webhook.py - "serverless" mode, used by the Vercel deployment (api/index.py).
+webhook.py - "serverless" mode, used by the Vercel deployment (app.py).
 
 Instead of a program that runs all the time:
   * Telegram calls /api/telegram whenever someone messages the bot (a webhook)

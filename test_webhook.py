@@ -102,7 +102,7 @@ class EndpointTests(unittest.TestCase):
         m = mock.patch.object(webhook, "make_store", lambda: self.store)
         m.start()
         self.addCleanup(m.stop)
-        import api.index as index
+        import app as index
         self.index = importlib.reload(index)
         self.c = self.index.app.test_client()
 

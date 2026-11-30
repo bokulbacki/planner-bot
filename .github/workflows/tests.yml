@@ -10,7 +10,7 @@ jobs:
           python-version: "3.12"
       - run: pip install -r requirements.txt
       - run: python -m unittest -v test_core.py test_webhook.py
-      - run: python -m py_compile bot.py api/index.py
+      - run: python -m py_compile bot.py app.py
 
   postgres:
     runs-on: ubuntu-latest
