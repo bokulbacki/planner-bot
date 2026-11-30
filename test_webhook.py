@@ -158,6 +158,8 @@ class ClaudeInterpreterTests(unittest.TestCase):
             self.assertIsNone(webhook.make_llm())
         with mock.patch.dict(os.environ, {"Anthropic_Api_Key": "sk-x"}, clear=True):
             self.assertIsNotNone(webhook.make_llm())
+        with mock.patch.dict(os.environ, {"Anthhropic_api_key": "sk-ant-abc"}, clear=True):
+            self.assertEqual(webhook.anthropic_key(), "sk-ant-abc")
 
 
 try:

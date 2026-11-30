@@ -43,7 +43,7 @@ def health():
         missing.append("DATABASE_URL")
     return jsonify({"ok": True, "service": "planner-bot", "configured": not missing,
                     "missing": missing,
-                    "ai_interpreter": "claude" if env("ANTHROPIC_API_KEY") else "off",
+                    "ai_interpreter": "claude" if webhook.anthropic_key() else "off",
                     "hint": f"Add {', '.join(missing)} in Vercel, then redeploy" if missing else None})
 
 

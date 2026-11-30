@@ -83,9 +83,17 @@ def make_store() -> Store:
                  default_evening=env("EVENING_TIME", "20:00"))
 
 
-def make_llm():
-    """The AI interpreter, if ANTHROPIC_API_KEY is set; otherwise None (rules only)."""
+def anthropic_key() -> str:
+    """ANTHROPIC_API_KEY, or a Claude key saved under any other name (they start with sk-ant-)."""
     key = env("ANTHROPIC_API_KEY")
+    if key:
+        return key
+    return next((v.strip() for k, v in sorted(os.environ.items()) if v.strip().startswith("sk-ant-")), "")
+
+
+def make_llm():
+    """The AI interpreter, if a Claude key is set; otherwise None (rules only)."""
+    key = anthropic_key()
     return claude_rewriter(key, env("CLAUDE_MODEL") or "claude-haiku-5-5") if key else None
 
 
