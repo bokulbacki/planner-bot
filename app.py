@@ -33,7 +33,7 @@ def with_store(fn):
 
 
 def env(name):
-    return os.environ.get(name, "")
+    return webhook.env(name)
 
 
 @app.get("/")

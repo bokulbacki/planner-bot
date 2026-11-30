@@ -42,6 +42,12 @@ class WebhookLogicTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(webhook.database_url(), "")
 
+    def test_setting_names_ignore_case(self):
+        with mock.patch.dict(os.environ, {"Telegram_Bot_Token": " abc "}, clear=True):
+            self.assertEqual(webhook.env("TELEGRAM_BOT_TOKEN"), "abc")
+        with mock.patch.dict(os.environ, {"database_url": "postgresql://x"}, clear=True):
+            self.assertEqual(webhook.database_url(), "postgresql://x")
+
     def test_long_reply_is_trimmed(self):
         self.assertLessEqual(len(webhook.fit("x\n" * 5000)), webhook.TELEGRAM_LIMIT)
 

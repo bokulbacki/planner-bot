@@ -52,7 +52,7 @@ _NON_LIBPQ = {"supa", "pgbouncer", "connection_limit", "pool_timeout", "schema"}
 def database_url() -> str:
     """DATABASE_URL if set; otherwise the variable Vercel's Supabase integration adds."""
     for name in ("DATABASE_URL", "POSTGRES_URL", "POSTGRES_PRISMA_URL"):
-        url = os.environ.get(name, "").strip()
+        url = env(name)
         if url:
             break
     else:
@@ -68,13 +68,13 @@ def make_store() -> Store:
         raise RuntimeError("No database configured: set DATABASE_URL (Supabase's Transaction pooler "
                            "connection string) or connect Supabase to this Vercel project")
     return Store(url,
-                 default_tz=os.getenv("TIMEZONE", "America/Chicago"),
-                 default_morning=os.getenv("MORNING_TIME", "07:00"),
-                 default_evening=os.getenv("EVENING_TIME", "20:00"))
+                 default_tz=env("TIMEZONE", "America/Chicago"),
+                 default_morning=env("MORNING_TIME", "07:00"),
+                 default_evening=env("EVENING_TIME", "20:00"))
 
 
 def allowed_ids() -> set[int]:
-    return {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").replace(" ", "").split(",") if x}
+    return {int(x) for x in env("ALLOWED_USER_IDS").replace(" ", "").split(",") if x}
 
 
 # ---------------------------------------------------------------- Telegram API
