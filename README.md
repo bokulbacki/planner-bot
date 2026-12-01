@@ -1,5 +1,7 @@
 # Telegram Planner Bot
 
+> Maintaining this bot? Start with [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
 A personal to-do agent that lives in Telegram. **For users, getting started is one tap:** open the bot's link, press **Start**, and that's it. There's no app to install, no account to create and no setup.
 
 - **☀️ Every morning:** your numbered list (overdue, today, anytime)
